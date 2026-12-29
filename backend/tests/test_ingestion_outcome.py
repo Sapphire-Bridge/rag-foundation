@@ -36,8 +36,9 @@ def ingest(document, db_session, session_factory, tmp_path, monkeypatch):
 
     def run(status: Any = None, upload: Any = None, timeout_s: float = 60) -> Document:
         def upload_file(*_args: Any, **_kwargs: Any) -> UploadResult:
-            if isinstance(upload, BaseException):
-                raise upload
+            outcome = upload.pop(0) if isinstance(upload, list) else upload
+            if isinstance(outcome, BaseException):
+                raise outcome
             return UploadResult(operation_name="operations/1", file_id="files/1")
 
         rag = SimpleNamespace(
@@ -94,6 +95,21 @@ def test_settled_second_attempt_does_not_settle_the_first(ingest, db_session):
     document.op_name = None
     db_session.commit()
     assert ingest(status=DONE).indexing_unsettled is False
+
+
+@pytest.mark.parametrize(
+    ("second", "status", "outcome", "unsettled"),
+    [
+        pytest.param(_api_error(400), None, DocumentStatus.ERROR, True, id="rejected"),
+        pytest.param(None, FAILED, DocumentStatus.ERROR, True, id="operation-failed"),
+        pytest.param(None, DONE, DocumentStatus.DONE, False, id="indexed"),
+    ],
+)
+def test_repeated_upload_does_not_settle_a_lost_one(ingest, second, status, outcome, unsettled):
+    """The worker repeats an upload within one job. The provider may have accepted the one without an answer."""
+    document = ingest(status=status, upload=[TimeoutError(), second, second])
+
+    assert (document.status, document.indexing_unsettled) == (outcome, unsettled)
 
 
 def test_worker_that_dies_leaves_an_unsettled_document(ingest, document, db_session, session_factory, monkeypatch):

@@ -48,8 +48,16 @@ def _op_status(rag: Any, op_name: str) -> dict[str, Any]:
     retry=retry_if_exception_type(RETRYABLE_EXCEPTIONS),
     reraise=True,
 )
-def _upload_file_with_retry(rag: Any, store: Store, local_path: str, display_name: str | None) -> UploadResult:
-    return rag.upload_file(store.fs_name, local_path, display_name=display_name)
+def _upload_file_with_retry(
+    rag: Any, store: Store, local_path: str, display_name: str | None, unanswered: list[Exception]
+) -> UploadResult:
+    """Upload a file. `unanswered` collects the failed attempts that the provider may have accepted."""
+    try:
+        return rag.upload_file(store.fs_name, local_path, display_name=display_name)
+    except Exception as exc:
+        if not _was_rejected(exc):
+            unanswered.append(exc)
+        raise
 
 
 def _cleanup_temp_file(path: str) -> None:
@@ -235,14 +243,17 @@ def run_ingestion_sync(
 
         upload_result: UploadResult | None = None
         if not document.op_name:
+            unanswered: list[Exception] = []
             try:
                 upload_result = _upload_file_with_retry(
-                    rag, store, local_path, document.display_name or document.filename
+                    rag, store, local_path, document.display_name or document.filename, unanswered
                 )
-            except Exception as exc:
-                if _was_rejected(exc):
+            except Exception:
+                if not unanswered:
                     document.indexing_unsettled = unsettled_before
                 raise
+            if unanswered:  # stays open even if the operation of the last attempt fails
+                unsettled_before = True
             op_name = upload_result.operation_name
             if op_name and len(op_name) > 255:
                 logger.warning("Op name too long; truncating", extra={"document_id": document.id})
