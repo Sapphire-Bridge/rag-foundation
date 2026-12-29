@@ -20,8 +20,23 @@ _FILE_LOCATION_SCHEMES = {"file", "gs", "s3", "http", "https"}
 _SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.-]+):", re.IGNORECASE)
 _DRIVE_RE = re.compile(r"^[a-z]:", re.IGNORECASE)
 _PROVIDER_RESOURCE_RE = re.compile(r"(^|/)(fileSearchStores|files|corpora|operations)/[^/.]+(/|$)")
-# A location inside other text, such as "See gs://bucket/a.md" or "in /srv/a.md".
-_EMBEDDED_LOCATION_RE = re.compile(r"[a-z][a-z0-9+.-]+:/|\s(~?/|[a-z]:/)\S", re.IGNORECASE)
+# The same as the whole rest of a text: an ID that says nothing about the document's path.
+_ONLY_PROVIDER_RESOURCE_RE = re.compile(
+    r"(^|/)(fileSearchStores|files|corpora|operations)/[^/.]+(/documents/[^/.]+)?/?$"
+)
+_STORE_RESOURCE_RE = re.compile(r"(?:^|/)(fileSearchStores/[^/?#]+)")
+# A location inside other text, such as "See gs://bucket/a.md", "in /srv/a.md" or "(/srv/a.md)".
+_EMBEDDED_LOCATION_RE = re.compile(
+    r"[a-z][a-z0-9+.-]+:/"
+    r"|[\s(\[{<\"'\u201e\u201c\u201a\u2018\u00ab\u00bb=,;|\u2013\u2014](~?/|[a-z]:/)\S"
+    r"|(?<!^[a-z]):~?/\S"  # but not the drive in "C:/a.md"
+    r"|(?<!\w)~[a-z_][\w.-]*/\S",
+    re.IGNORECASE,
+)
+# Only for titles, because folders may have such names: "[Note]/srv/a.md", "see ../a.md", "a b.pdf?token=x".
+_LOCATION_IN_TITLE_RE = re.compile(
+    r"(?<![\w\u20ac$\u00a3%])/[^\s/]+/|(?<![\w.])\.\./|[?#;&][\w.~%-]+=\S|\.[a-z0-9]{1,5}[?#]\S", re.IGNORECASE
+)
 _MAX_DECODING_ROUNDS = 3
 
 
@@ -60,12 +75,38 @@ def _parse_location(uri: Any) -> Optional[tuple[list[str], bool]]:
             path = path[2:].partition("/")[2]  # without host or bucket
     elif path.startswith("//"):
         path = path[2:].partition("/")[2].partition("/")[2]  # without server and share
-    if re.search(r"[?#]", path) or _EMBEDDED_LOCATION_RE.search(path) or _PROVIDER_RESOURCE_RE.search(path):
+    if re.search(r"[?#]|;[\w.~%-]+=", path) or _EMBEDDED_LOCATION_RE.search(path) or _PROVIDER_RESOURCE_RE.search(path):
         return None
     segments = [s for s in path.split("/") if s not in ("", ".")]
     if not segments or segments[-1] == ".." or path.endswith("/"):
         return None
     return segments, internal or ".." in segments
+
+
+def named_store(value: Any) -> Optional[str]:
+    """Provider name of the store a resource name or URL lies in, for example "fileSearchStores/a"."""
+    match = _STORE_RESOURCE_RE.search(_decode(value) or "")
+    return match.group(1) if match else None
+
+
+def _is_shortened(value: Any, sent: Optional[str]) -> bool:
+    """Whether `sent`, the visible form of a provider field, lacks something that tells documents apart."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    if sent and unicodedata.normalize("NFC", sent.strip()) == unicodedata.normalize("NFC", value.strip()):
+        return False
+    if location := _parse_location(value):
+        segments, _internal = location
+        return len(segments) > 1 and sent != "/".join(segments)
+    text = _decode(value)
+    if text is None:
+        return True
+    if _ONLY_PROVIDER_RESOURCE_RE.search(text):
+        return False
+    rest = _SCHEME_RE.sub("", text)
+    if rest.startswith("//"):
+        rest = rest[2:].partition("/")[2]
+    return bool(rest.strip("/"))
 
 
 def _looks_like_location(title: str) -> bool:
@@ -74,6 +115,7 @@ def _looks_like_location(title: str) -> bool:
         return True
     return bool(
         _EMBEDDED_LOCATION_RE.search(text)
+        or _LOCATION_IN_TITLE_RE.search(text)
         or re.match(r"^[a-z][a-z0-9+.-]*:\S*/", text, re.IGNORECASE)
         or text.startswith(("/", "~/"))
         or ".." in text.split("/")
@@ -117,6 +159,9 @@ def _public_title(title: Any, reference: Mapping[str, str], known_names: Collect
         return fallback
     if unicodedata.normalize("NFC", title.strip()) in known_names or not _looks_like_location(title):
         return title
+    location = _parse_location(title)
+    if location and not location[1]:
+        return fallback  # looks relative, but is a location after other text: "[Note]/srv/a.md"
     named = _public_reference(title, known_names)
     return named.get("uri") or named.get("filename") or fallback
 
@@ -129,6 +174,8 @@ def public_source(
 
     `stores` maps the queried stores from provider name to ID. `storeId` is only set if the
     provider named the store. If it did not, the field is missing: nothing is inferred.
+    `shortened` lists the fields of which a part had to be left out, so that nobody takes
+    the rest for all the provider said.
     """
     if citation.get("source_type") == "web":
         title = _public_title(citation.get("title"), {}, ())
@@ -137,9 +184,13 @@ def public_source(
     if store and stores is not None and store not in stores:
         return None
     reference = _public_reference(citation.get("uri"), known_names)
+    title = _public_title(citation.get("title"), reference, known_names)
+    sent = {"uri": reference.get("uri") or reference.get("filename"), "title": title}
+    shortened = [key for key, value in sent.items() if _is_shortened(citation.get(key), value)]
     return {
-        "title": _public_title(citation.get("title"), reference, known_names),
+        "title": title,
         "snippet": citation.get("snippet"),
         **reference,
         **({"storeId": stores[store]} if store and stores else {}),
+        **({"shortened": shortened} if shortened else {}),
     }

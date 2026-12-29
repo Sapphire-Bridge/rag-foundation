@@ -78,6 +78,14 @@ class TestGeminiRag:
         [
             ({"documentName": "fileSearchStores/b/documents/2"}, "fileSearchStores/b"),
             ({"documentName": "projects/p/documents/2"}, None),
+            ({"uri": "fileSearchStores/b/documents/2"}, "fileSearchStores/b"),
+            ({"uri": "https://host/v1beta/fileSearchStores%2Fb/documents/2"}, "fileSearchStores/b"),
+            ({"uri": "gs://bucket/fileSearchStores.md"}, None),
+            ({"documentName": "fileSearchStores/b/documents/2", "uri": "gs://bucket/a.md"}, "fileSearchStores/b"),
+            (
+                {"documentName": "fileSearchStores/b/documents/2", "uri": "fileSearchStores/b/documents/7"},
+                "fileSearchStores/b",
+            ),
             ({}, None),
         ],
     )
@@ -90,14 +98,20 @@ class TestGeminiRag:
 
         assert [c["store"] for c in GeminiRag.extract_citations_from_response(response)] == [store]
 
-    def test_conflicting_store_fields_match_no_store(self):
-        context = SimpleNamespace(
-            title="t",
-            uri=None,
-            text="x",
-            file_search_store="fileSearchStores/a",
-            document_name="fileSearchStores/b/documents/2",
-        )
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"file_search_store": "fileSearchStores/a", "document_name": "fileSearchStores/b/documents/2"},
+            {"document_name": "fileSearchStores/a/documents/1", "uri": "fileSearchStores/b/documents/2"},
+            {"document_name": "fileSearchStores/a/documents/1", "title": "fileSearchStores/b/documents/2"},
+            {
+                "document_name": "fileSearchStores/a/documents/1",
+                "uri": "https://h/v1/fileSearchStores%252Fb/documents/2",
+            },
+        ],
+    )
+    def test_conflicting_store_fields_match_no_store(self, fields):
+        context = SimpleNamespace(**{"title": "t", "uri": None, "text": "x", **fields})
         chunk = SimpleNamespace(retrieved_context=context)
         response = SimpleNamespace(
             candidates=[SimpleNamespace(grounding_metadata=SimpleNamespace(grounding_chunks=[chunk]))]

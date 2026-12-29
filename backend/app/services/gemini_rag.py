@@ -12,6 +12,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 from ..config import settings
 from ..genai import genai, types, errors
 from ..metrics import gemini_calls_total, gemini_latency
+from .citations import named_store
 
 logger = logging.getLogger(__name__)
 
@@ -245,13 +246,23 @@ def _cited_store(context: Any) -> Optional[str]:
     Provider name of the store a source comes from, or None if the provider does not say.
 
     The SDK reports it in `file_search_store` or as a part of `document_name`, depending on
-    its version. If both are set and differ, the result matches no store.
+    its version. The address can name it, too. If they differ, the result matches no store.
     """
     store = getattr(context, "file_search_store", None)
     document = getattr(context, "document_name", None)
     names = {store} if isinstance(store, str) and store else set()
     if isinstance(document, str) and (match := re.match(r"(fileSearchStores/[^/]+)/documents/", document)):
         names.add(match.group(1))
+    title = getattr(context, "title", None)
+    names.update(
+        name
+        for name in (
+            named_store(getattr(context, "uri", None)),
+            # A title is free text. Only one that is nothing but a resource name counts.
+            named_store(title) if isinstance(title, str) and title.strip().startswith("fileSearchStores/") else None,
+        )
+        if name
+    )
     if len(names) > 1:
         return "conflicting stores"
     return names.pop() if names else None

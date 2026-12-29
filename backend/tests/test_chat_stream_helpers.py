@@ -75,6 +75,7 @@ def _citation_payload(citation: dict, stores: dict[str, int] | None = None) -> d
         ("%25252525252Fdemo", {}),
         ("foo/a.md?tag=DEMO#x", {}),
         ("foo/a.md%3Ftag=DEMO", {}),
+        ("foo/a.md;tag=DEMO", {}),
         ("a.md\nsecret", {}),
         ("gs://bucket-demo", {}),
         ("gs://bucket-demo/", {}),
@@ -156,7 +157,27 @@ def test_source_from_another_store_is_left_out(stores):
         ("custom:zone/a.md", None, "Source"),
         ("foo/a.md?tag=DEMO", None, "Source"),
         ("fileSearchStores/x/documents/y", None, "Source"),
+        # Inside other text, whatever stands before it.
+        ("Note (/srv/bucket-demo/a.md)", "docs/b.md", "b.md"),
+        ("Note:/srv/bucket-demo/a.md", "docs/b.md", "b.md"),
+        ("[Note]/srv/bucket-demo/a.md", "docs/b.md", "b.md"),
+        ("Note (C:\\bucket-demo\\a.md)", "docs/b.md", "b.md"),
+        ("Note (\\\\bucket-demo\\a.md)", "docs/b.md", "b.md"),
+        ("Note (~demo/bucket-demo/a.md)", "docs/b.md", "b.md"),
+        ("Note ../bucket-demo/a.md", "docs/b.md", "b.md"),
+        ("Note%20%28%2Fsrv%2Fbucket-demo%2Fa.md%29", "docs/b.md", "b.md"),
+        ("Report v2.pdf?token=DEMO", "docs/b.md", "b.md"),
+        ("Report v2.pdf#sig=DEMO", "docs/b.md", "b.md"),
+        ("Note (/bucket-demo)", "docs/b.md", "b.md"),
+        ("Note [C:/bucket-demo]", "docs/b.md", "b.md"),
+        ("Report v2.pdf?DEMO", "docs/b.md", "b.md"),
+        ("Report v2.pdf ?token=DEMO", "docs/b.md", "b.md"),
+        ("Report v2.pdf;token=DEMO", "docs/b.md", "b.md"),
         # Ordinary titles stay as they are.
+        ("Section A.B", "docs/b.md", "Section A.B"),
+        ("Report (2026/27), TCP/IP and C++/CLI", None, "Report (2026/27), TCP/IP and C++/CLI"),
+        ("Prices in \u20ac/kg (approx.)", None, "Prices in \u20ac/kg (approx.)"),
+        ("Why C#? a=b", None, "Why C#? a=b"),
         ("Quarterly report", "gs://bucket-demo/x.pdf", "Quarterly report"),
         ("alpha/policy.md", None, "alpha/policy.md"),
         ("Q&A: how much? 100%", None, "Q&A: how much? 100%"),
@@ -197,6 +218,41 @@ def test_known_document_name_is_recognized_in_a_provider_location(uri, names, ex
 
     assert payload.get("uri") == expected
     assert "bucket" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    ("title", "uri", "shortened"),
+    [
+        ("t", "gs://bucket/x/beta/policy.md", ["uri"]),
+        ("t", "gs://bucket/BETA/policy.md", ["uri"]),
+        ("t", "custom://zone/policy.md", ["uri"]),
+        ("t", "beta/policy.md?tag=x", ["uri"]),
+        ("t", "gs://bucket/files/beta/policy", ["uri"]),
+        ("gs://bucket/BETA/policy.md", "beta/policy.md", ["title"]),
+        ("See gs://bucket/x", None, ["title"]),
+        # Nothing is missing, or it says nothing about the document.
+        ("t", "gs://bucket/beta/policy.md", None),
+        ("t", "gs://bucket/policy.md", None),
+        ("t", "beta/policy.md", None),
+        ("t", "files/abc123", None),
+        ("t", "https://host/v1/fileSearchStores/s/documents/d", None),
+        ("t", "mock://document", None),
+        ("t", None, None),
+    ],
+)
+def test_frame_says_which_fields_lost_a_part_of_the_location(title, uri, shortened):
+    citation = {"index": 0, "title": title, "uri": uri}
+    rag = SimpleNamespace(extract_citations_from_response=lambda _resp: [citation])
+
+    payload = _payload(next(chat_routes._citation_frames(rag, object(), None, {"beta/policy.md"}.intersection)))
+
+    assert payload.get("shortened") == shortened
+    assert "bucket" not in json.dumps(payload) and "BETA" not in json.dumps(payload)
+
+
+def test_web_title_shows_no_location():
+    payload = _citation_payload({"title": "Note (/srv/demo/a.md)", "uri": None, "source_type": "web"})
+    assert payload["title"] == "Source"
 
 
 def test_document_names_come_only_from_the_queried_stores(session_factory, db_session):

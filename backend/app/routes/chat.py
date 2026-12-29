@@ -717,8 +717,8 @@ def _citation_frames(
     """
     Map extracted citations to source-document SSE frames.
 
-    `sourceId` is only the position in this answer. `uri`, `filename`, `storeId` and
-    `sourceType` ("web") are optional. `stores` maps the queried stores from provider name
+    `sourceId` is only the position in this answer. `uri`, `filename`, `storeId`,
+    `sourceType` ("web") and `shortened` (fields that lack a part) are optional. `stores` maps the queried stores from provider name
     to ID, and `find_names` returns which of some names belong to documents in them.
     Sources from other stores are left out.
     """
