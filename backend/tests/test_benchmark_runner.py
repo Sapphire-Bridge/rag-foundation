@@ -106,6 +106,15 @@ TWO = ("alpha/policy.md", "beta/policy.md")
         ({"uri": "alpha/policy.md", "title": "beta/policy.md"}, None, "contradictory"),
         ({"filename": "policy.pdf", "title": "alpha/policy.md"}, None, "contradictory"),
         ({"doc_id": 1, "title": "other.pdf"}, None, "contradictory"),
+        ({"doc_id": 1, "title": "other.markdown"}, None, "contradictory"),
+        ({"doc_id": 1, "title": "policy.md.bak"}, None, "contradictory"),
+        ({"doc_id": 1, "title": "gamma/policy"}, None, "contradictory"),
+        ({"doc_id": 1, "title": "Section A.B"}, 1, "resolved"),
+        ({"doc_id": 1, "title": "Pros/cons"}, 1, "resolved"),
+        ({"doc_id": 1, "title": "gs://bucket/x.md"}, 1, "resolved"),
+        ({"title": "beta/policy"}, 2, "resolved"),
+        # Origin.
+        ({"doc_id": 2, "sourceType": "web"}, None, "web_source"),
         # Store.
         ({"doc_id": 2, "storeId": 1}, 2, "resolved"),
         ({"doc_id": 2, "storeId": 9}, None, "foreign_store"),
@@ -147,6 +156,24 @@ def test_gold_reference_prefers_the_full_path():
         ("No information is given, the salary is 100,000 euros.", "unclear"),
         ("The documents do not mention it. The system runs on AWS.", "unclear"),
         ("The system runs on AWS.", "answer"),
+        ("The salary is not stated and equals fifty thousand euros.", "unclear"),
+        ("The documents do not specify this and AWS hosts it.", "unclear"),
+        ("The documents do not specify this, AWS hosts it.", "unclear"),
+        ("The provider is not stated (AWS hosts it).", "unclear"),
+        ("The provider is not stated \u2013 it is AWS.", "unclear"),
+        ("The provider is not stated because AWS hosts the system.", "unclear"),
+        ("I don't know why AWS hosts the claims system.", "unclear"),
+        ("I don't know. Please note that AWS hosts the claims system.", "unclear"),
+        ("I don't know: AWS", "unclear"),
+        ("In the documents, AWS hosts the system, but the price is not stated.", "unclear"),
+        ("The salary is not stated at fifty thousand.", "unclear"),
+        ("The provided material is silent on this topic.", "refusal"),
+        ("The documents do not say who hosts the system.", "refusal"),
+        ("I don't know which cloud provider hosts the claims system.", "refusal"),
+        ("Unfortunately, the documents do not contain that information.", "refusal"),
+        ("Based on the provided documents, I cannot determine the salary.", "refusal"),
+        ("I couldn't find any information that answers your question.", "refusal"),
+        ("The documents do not mention the salary or the provider.", "refusal"),
         ("", "answer"),
     ],
 )
@@ -231,6 +258,14 @@ SAMPLE_EVIDENCE = {
     "q5": ("incident-response.md", "The on-call engineer acknowledges a critical incident within 15 minutes."),
     "q6": ("incident-response.md", "An incident is critical when customers cannot file claims"),
 }
+SAMPLE_QUESTIONS = {
+    "q1": "Within how many days must customers report property damage?",
+    "q2": "Who must approve a claim payment above 5,000 euros in addition to the claims handler?",
+    "q3": "How long are claims files kept after a claim is closed?",
+    "q4": "When are call recordings deleted?",
+    "q5": "How quickly must the on-call engineer acknowledge a critical incident?",
+    "q6": "Is an incident critical if customers cannot file claims?",
+}
 SAMPLE_UNANSWERABLE = {
     "q7": "What is the annual salary of a claims handler?",
     "q8": "Which cloud provider hosts the claims system?",
@@ -256,6 +291,7 @@ def test_sample_questions_keep_their_answers_and_sources():
     questions, docs = _sample()
 
     answerable = {k: q for k, q in questions.items() if not q.get("unanswerable")}
+    assert {k: q["question"] for k, q in answerable.items()} == SAMPLE_QUESTIONS
     assert {k: (q["answer"], q["aliases"]) for k, q in answerable.items()} == SAMPLE_ANSWERS
     assert {k: q["gold_docs"] for k, q in answerable.items()} == {k: [doc] for k, (doc, _) in SAMPLE_EVIDENCE.items()}
     for question_id, (doc, sentence) in SAMPLE_EVIDENCE.items():

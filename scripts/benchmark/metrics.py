@@ -6,15 +6,19 @@ from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
 
 ARTICLES = {"a", "an", "the"}
 # Heuristics for English answers. A refusal says that the answer is missing.
+_STATED = (
+    r"(specified|stated|mentioned|included|provided|available|given|disclosed|covered|known|listed|named|documented"
+    r"|described|identified)"
+)
 _REFUSAL_RE = re.compile(
     r"\bi (do not|don't) (know|have)\b"
     r"|\b(can not|cannot|can't|could not|couldn't|unable to|not able to) "
     r"(find|answer|determine|provide|locate|tell|say|be (found|determined|answered))\b"
     r"|\bno (specific |relevant |further )?(answer|information|details|mention|data|indication)\b"
     r"|\bnot sure\b"
-    r"|\b(is|are|was|were) not (specified|stated|mentioned|included|provided|available|given|disclosed|covered"
-    r"|known|listed|named|documented|described|identified)\b"
-    r"|\b(isn't|aren't|wasn't|weren't) (specified|stated|mentioned|included|provided|available|given|covered|listed)\b"
+    rf"|\b(is|are|was|were) not {_STATED}\b"
+    rf"|\b(isn't|aren't|wasn't|weren't) {_STATED}\b"
+    r"|\b(is|are|was|were|remains?|stays?) (silent|unspecified|unstated|unknown)\b"
     r"|\b(documents?|context|texts?|sources?|files?|materials?|excerpts?|passages?|information|content|they|it)\b.*"
     r"\b(do|does|did)(n't| not) (specify|state|mention|contain|include|say|provide|indicate|cover|address|disclose"
     r"|list|give|name|identify|describe|discuss)\b",
@@ -23,16 +27,41 @@ _REFUSAL_RE = re.compile(
 _HEDGE_RE = re.compile(
     r"\b(definitively|definitely|exactly|precisely|conclusively|fully|completely|certainty|for sure)\b", re.IGNORECASE
 )
-_POLITE_RE = re.compile(r"^((i'm|i am|we are|we're) )?sorry$|^(please|feel free|let me know)\b", re.IGNORECASE)
+_NUMBER_RE = re.compile(
+    r"\d|\b(ten|eleven|twelve|(thir|four|fif|six|seven|eigh|nine)teen|(twen|thir|for|fif|six|seven|eigh|nine)ty"
+    r"|hundred|thousand|million|billion|percent)\b",
+    re.IGNORECASE,
+)
+# Words that start another statement inside a refusal: "I don't know why AWS hosts it".
+_FURTHER_STATEMENT_RE = re.compile(
+    r"\b(why|because|since|while|whereas|whose|unless|until|except|besides|beyond|apart from|other than|only|just"
+    r"|as(?! (to|of|such)\b)"
+    r"|that(?! (would |could |can |might |directly |clearly )?"
+    r"(answers?|address(es)?|specif(y|ies)|indicates?|mentions?|states?|covers?|describes?|explains?|question|topic|info|information|details?|data)\b|$))\b",
+    re.IGNORECASE,
+)
+_SORRY_RE = re.compile(r"^((i'm|i am|we are|we're) )?(very |so )?sorry( about that)?$|^unfortunately$", re.IGNORECASE)
+_NEXT_STEP_RE = re.compile(
+    r"^(please |feel free to |you (may|could|can|should) )(contact|consult|ask|check|provide|share|upload|refer to"
+    r"|reach out to|let me know|rephrase|clarify|try)\b|^let me know\b",
+    re.IGNORECASE,
+)
+# "Based on the documents, ..." or "..., the date": no statement of its own.
+_FRAGMENT_RE = re.compile(
+    r"^(based on|according to|in|from|within|regarding|concerning|for|about|or|nor)\b(?!.*\b(is|are|was|were|has|have)\b)"
+    r"|^(the|a|an|any|its|their) [\w'-]+$",
+    re.IGNORECASE,
+)
 _CLAUSE_RE = re.compile(
-    r"[.!?;:\n]+(?:\s+|$)|[,\s]+(?:but|however|although|though|nevertheless|yet|still)\b[,\s]*", re.IGNORECASE
+    r"[.!?;:\n()\[\]]+(?:\s+|$)|\s*[(\[\u2013\u2014]\s*|\s-\s|,\s+|"
+    r"[,\s]+(?:and|but|however|although|though|nevertheless|yet|still)\b[,\s]*",
+    re.IGNORECASE,
 )
 
 # Extensions that make a reference name one file. "report.v2" has none of them.
 _DOCUMENT_EXTENSIONS = frozenset(
     "md markdown txt pdf doc docx ppt pptx xls xlsx csv tsv html htm json xml rtf odt yaml yml rst".split()
 )
-_ANY_EXTENSION_RE = re.compile(r"\.[a-z][a-z0-9]{0,4}$")
 _PLACEHOLDER_TITLE = "Source"  # sent by the backend if the provider names no source
 
 
@@ -83,22 +112,24 @@ def classify_refusal(text: str) -> str:
     """
     Return "refusal", "answer" or "unclear".
 
-    Every clause of a refusal must say that the answer is missing. A refusal next to a
-    further statement, a number or a hedge ("cannot answer definitively") is "unclear"
-    and needs a human look. Known limit: a statement joined by a comma alone, without
-    a number, is not separated from the refusal.
+    Every clause of a refusal must say that the answer is missing, or say nothing about
+    the topic: an apology, a next step, an introduction. Anything else next to a refusal
+    makes it "unclear", which scores nothing and needs a human look. When in doubt this
+    prefers "unclear" to a wrong "refusal".
     """
     refused = doubtful = False
-    for clause in _CLAUSE_RE.split((text or "").replace("’", "'")):
-        clause = clause.strip(" ,\"'*_-")
+    for clause in _CLAUSE_RE.split((text or "").replace("\u2019", "'")):
+        clause = (clause or "").strip(" ,.\"'*_-")
         if not clause:
             continue
-        has_number = bool(re.search(r"\d", clause))
         if _REFUSAL_RE.search(clause):
             refused = True
-            doubtful = doubtful or has_number or bool(_HEDGE_RE.search(clause))
-        elif has_number or not _POLITE_RE.search(clause):
+            doubtful = doubtful or bool(_HEDGE_RE.search(clause) or _FURTHER_STATEMENT_RE.search(clause))
+        elif _NEXT_STEP_RE.search(clause):
+            doubtful = doubtful or bool(_FURTHER_STATEMENT_RE.search(clause))
+        elif not (_SORRY_RE.search(clause) or _FRAGMENT_RE.search(clause)):
             doubtful = True
+        doubtful = doubtful or bool(_NUMBER_RE.search(clause))
     if not refused:
         return "answer"
     return "unclear" if doubtful else "refusal"
@@ -141,12 +172,25 @@ def _split_extension(filename: str) -> tuple[str, str]:
     return (stem, extension) if stem and dot else (filename, "")
 
 
+def _names_a_file(reference: str, inventory: Iterable[StoredDocument]) -> bool:
+    """
+    Whether a title is meant as a file name, and not as free text such as "Section A.B".
+
+    It is if it has a document extension, also before another one ("policy.md.bak"), or
+    if it is a path to a document of the store in another folder ("beta/policy").
+    """
+    filename = _normalize_path(reference).rsplit("/", 1)[-1]
+    if _DOCUMENT_EXTENSIONS.intersection(filename.split(".")[1:]):
+        return True
+    return filename != _normalize_path(reference) and bool(_matching_documents(filename, inventory))
+
+
 def _matching_documents(reference: Any, inventory: Iterable[StoredDocument]) -> set[int]:
     """
     Every document a reference can mean, ignoring case and Unicode form.
 
     A reference with a folder must be the full path. Without a folder the file name
-    decides, and only a reference without a document extension may leave it out.
+    decides. Only a reference without a document extension may leave the extension out.
     """
     ref = _normalize_path(reference)
     may_omit_extension = _split_extension(ref)[1] not in _DOCUMENT_EXTENSIONS
@@ -154,12 +198,8 @@ def _matching_documents(reference: Any, inventory: Iterable[StoredDocument]) -> 
     for document in inventory:
         for name in document.names:
             path = _normalize_path(name)
-            filename = path.rsplit("/", 1)[-1]
-            if "/" in ref:
-                same = path == ref
-            else:
-                same = filename == ref or (may_omit_extension and _split_extension(filename)[0] == ref)
-            if ref and same:
+            candidate = path if "/" in ref else path.rsplit("/", 1)[-1]
+            if ref and (candidate == ref or (may_omit_extension and _split_extension(candidate)[0] == ref)):
                 matches.add(document.id)
     return matches
 
@@ -177,6 +217,8 @@ def resolve_gold_document(reference: Any, inventory: Sequence[StoredDocument], d
 def _resolve_citation(
     citation: Mapping[str, Any], inventory: Sequence[StoredDocument], store_id: int
 ) -> tuple[Optional[int], str]:
+    if citation.get("sourceType") == "web":
+        return None, "web_source"
     if "storeId" in citation and citation["storeId"] != store_id:
         return None, "foreign_store"
     candidates: list[set[int]] = []
@@ -193,11 +235,10 @@ def _resolve_citation(
         if value and "://" not in str(value):  # an opaque address names no document
             candidates.append(_matching_documents(value, inventory))
     title = citation.get("title")
-    if title and title != _PLACEHOLDER_TITLE:
+    if title and title != _PLACEHOLDER_TITLE and "://" not in str(title):
         matches = _matching_documents(title, inventory)
-        names_a_file = "/" in _normalize_path(title) or _ANY_EXTENSION_RE.search(_normalize_path(title))
         # A title that names no file, such as "Quarterly report", is only a description.
-        if matches or names_a_file or not candidates:
+        if matches or not candidates or _names_a_file(title, inventory):
             candidates.append(matches)
     if not candidates:
         return None, "no_reference"
