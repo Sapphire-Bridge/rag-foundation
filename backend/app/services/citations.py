@@ -38,6 +38,10 @@ _LOCATION_IN_TITLE_RE = re.compile(
     r"(?<![\w\u20ac$\u00a3%])/[^\s/]+/|(?<![\w.])\.\./|[?#;&][\w.~%-]+=\S|\.[a-z0-9]{1,5}[?#]\S", re.IGNORECASE
 )
 _FILE_EXTENSION_RE = re.compile(r"\.[a-z][a-z0-9]{0,8}$", re.IGNORECASE)
+# A name with one of these is complete. "report.v2" is not. The same list as in scripts/benchmark/metrics.py.
+_DOCUMENT_EXTENSION_RE = re.compile(
+    r"\.(md|markdown|txt|pdf|docx?|pptx?|xlsx?|csv|tsv|html?|json|xml|rtf|odt|ya?ml|rst)$", re.IGNORECASE
+)
 _MAX_DECODING_ROUNDS = 3
 
 
@@ -146,7 +150,7 @@ def _is_same_name(reference: str, name: str) -> bool:
     """Whether a reference means this name, apart from upper case and an extension it leaves out."""
     ref, key = _document_key(reference), _document_key(name)
     stem, dot, _extension = key.rpartition(".")
-    return ref == key or bool(dot) and ref == stem and "." not in ref.rsplit("/", 1)[-1]
+    return ref == key or bool(dot) and ref == stem and not _DOCUMENT_EXTENSION_RE.search(ref)
 
 
 def _filename(path: str) -> str:

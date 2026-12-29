@@ -168,6 +168,30 @@ def test_title_from_the_uri_does_not_confirm_the_uri(tmp_path, named_documents):
     assert {row["id"]: row["citation_hit"] for row in bench.rows()} == {name: s[2] for name, s in sources.items()}
 
 
+SALARY_V2 = "Policies (2026)/HR/salary.v2.md"
+
+
+@pytest.mark.parametrize(
+    ("title", "uri", "hit"),
+    [
+        pytest.param("Policies (2026)/HR/salary.v2", SALARY_V2, 1, id="version-full"),
+        pytest.param("Policies (2026)/HR/salary.v2", "salary.v2.md", 1, id="version-short"),
+        pytest.param(SALARY_V2, SALARY_V2, 1, id="version-exact"),
+        pytest.param("salary.v2", SALARY_V2, 1, id="version-plain"),
+        pytest.param("Policies (2026)/HR/salary.v3", SALARY_V2, 0, id="different-version"),
+        pytest.param("memo.md", SALARY_V2, 0, id="other-file"),
+    ],
+)
+def test_version_in_a_file_name_is_not_its_extension(tmp_path, named_documents, title, uri, hit):
+    files = {SALARY_V2: "42", "memo.md": "14"}
+    find_names = named_documents(files)
+    backend = FakeBackend(reply=lambda _q, _s: answer("42", {"title": title, "uri": uri}, find_names=find_names))
+    bench = Bench(tmp_path, [_question(answer="42", gold_docs=[SALARY_V2])], files)
+
+    assert bench.run(backend)["valid"] is True
+    assert [(row["status"], row["citation_hit"]) for row in bench.rows()] == [("ok", hit)]
+
+
 @pytest.mark.parametrize(
     ("files", "title", "hit"),
     [
