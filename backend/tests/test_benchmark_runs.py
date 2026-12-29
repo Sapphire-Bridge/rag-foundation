@@ -230,7 +230,7 @@ def test_document_that_is_not_indexed_yet_invalidates_the_run(tmp_path):
     _assert_invalid(bench, bench.run(backend), "document_not_ready")
 
 
-def test_store_without_docs_path_needs_indexed_documents(tmp_path):
+def test_store_without_docs_path_is_only_a_diagnostic_run(tmp_path):
     backend = FakeBackend(reply=lambda _q, _s: answer("14", {"title": "a.md"}))
     bench = Bench(tmp_path, [_question(gold_docs=["a.md"])], {}, {"docs_path": None})
     _assert_invalid(bench, bench.run(backend), "store_empty")
@@ -238,8 +238,27 @@ def test_store_without_docs_path_needs_indexed_documents(tmp_path):
 
     summary = bench.run(backend)
 
-    assert (summary["status"], summary["content_verified"]) == ("completed", False)
-    assert summary["citation_hit_rate"] == 1
+    assert summary["valid"] is False, "nothing proves the content of the store"
+    assert not set(QUALITY) & set(summary)
+    assert (summary["status"], summary["content_verified"]) == ("unverified", False)
+    assert [(e["code"], e["store"]) for e in summary["errors"]] == [("unverified_store", "bench")]
+    assert (summary["diagnostics"]["em"], summary["diagnostics"]["citation_hit_rate"]) == (1, 1)
+    assert [row["content_verified"] for row in bench.rows()] == [False]
+    assert runner.exit_code(summary) == 2
+
+
+def test_one_unverified_side_store_invalidates_the_whole_run(tmp_path):
+    backend = FakeBackend(reply=lambda _q, _s: answer("14"))
+    backend.stores.append({"id": 77, "display_name": "side", "fs_name": "fileSearchStores/side"})
+    backend.add_document(77, "x.md")
+    bench = Bench(tmp_path, [_question(1), _question(2, store="side")], {"a.md": "a"})
+
+    summary = bench.run(backend)
+
+    assert summary["valid"] is False
+    assert not set(QUALITY) & set(summary)
+    assert [e["store"] for e in summary["errors"]] == ["side"]
+    assert [row["content_verified"] for row in bench.rows()] == [True, False]
 
 
 def test_upload_errors_leave_no_quality_run_and_no_old_results(tmp_path):

@@ -5,7 +5,7 @@ Standalone benchmark runner that reuses the existing backend API:
 - Run questions from a JSONL file through /api/chat (SSE), capture answers + citations
 - Compute EM/F1/refusal/citation-hit and write JSONL/CSV + summary
 
-Exit codes: 0 all rows ok, 1 completed with row errors, 2 invalid run without quality metrics.
+Exit codes: 0 all rows ok, 1 completed with row errors, 2 no valid quality result.
 """
 
 from __future__ import annotations
@@ -48,9 +48,9 @@ POLL_INTERVAL_S = 2.0
 IGNORED_OPTIONS = ("top_k", "language")
 CITATION_FIELDS = ("title", "snippet", "sourceId", "doc_id", "documentId", "uri", "filename", "storeId")
 CSV_FIELDS = (
-    "run_id bench id question domain difficulty context_doc expected_behavior pred_answer gold_answer unanswerable "
-    "em f1 refusal_ok refusal_class citation_hit document_recall latency_ms total_ms wait_ms attempts status "
-    "model_requested model"
+    "run_id bench id content_verified question domain difficulty context_doc expected_behavior pred_answer "
+    "gold_answer unanswerable em f1 refusal_ok refusal_class citation_hit document_recall latency_ms "
+    "total_ms wait_ms attempts status model_requested model"
 ).split()
 
 
@@ -570,6 +570,7 @@ def run_benchmark(
             "bench": bench.name,
             "store_display_name": store.name,
             "store_id": store.id,
+            "content_verified": store.content_verified,
             **{key: question.get(key) for key in ("id", "question", "domain", "difficulty", "context_doc")},
             "expected_behavior": question.get("expected_behavior"),
             **_score(question, gold, store, answer),
@@ -592,18 +593,26 @@ def run_benchmark(
 
     output.write_rows(rows)
     metrics = _summarize(rows)
+    unverified = {store.name for store in stores.values() if not store.content_verified}
+    if unverified:
+        # Nested, so that nobody compares these numbers with those of a verified run by mistake.
+        errors = [
+            run_error("unverified_store", f"Store {name} has no docs_path, so its content is not proven", store=name)
+            for name in sorted(unverified)
+        ]
+        result = {"status": "unverified", "valid": False, "errors": errors, "diagnostics": metrics}
+        for error in errors:
+            print(f"[unverified] {error['message']}; metrics are for diagnosis only", file=sys.stderr)
+    else:
+        status = "completed_with_errors" if metrics["error_count"] else "completed"
+        result = {"status": status, "valid": True, **metrics}
     summary = output.write_summary(
-        {
-            "status": "completed_with_errors" if metrics["error_count"] else "completed",
-            "valid": True,
-            "content_verified": all(store.content_verified for store in stores.values()),
-            "ignored_options": bench.ignored_options,
-            **metrics,
-        }
+        {"content_verified": not unverified, "ignored_options": bench.ignored_options, **result}
     )
     print(f"[done] wrote results.jsonl, results.csv and summary.json to {out_dir}")
     print(
-        f"[metrics] answerable={metrics['answerable_count']} EM={metrics['em']} F1={metrics['f1']} "
+        f"[{'diagnostics' if unverified else 'metrics'}] answerable={metrics['answerable_count']} "
+        f"EM={metrics['em']} F1={metrics['f1']} "
         f"citation_hits={metrics['citation_hit_count']}/{metrics['gold_docs_count']} "
         f"refusals={metrics['refusal_ok_count']}/{metrics['unanswerable_count']} "
         f"errors={metrics['error_count']}/{metrics['count']}"

@@ -25,7 +25,7 @@ Before the first question, the runner checks every store the questions use. It m
 - Missing files are uploaded, for example after a database reset or with another user.
 - A changed file, an additional or duplicate document, a document that is not indexed, or a document of unknown content ends the run as invalid. The runner never deletes anything: remove the document in the app, or use a new `display_name`. This also applies to stores filled by runner versions before this check.
 - `--skip-upload` uploads nothing, but the same check applies.
-- Without `docs_path`, the runner can only see the document list. The summary then says `"content_verified": false`.
+- Without `docs_path`, nothing proves what a store contains. The questions still run, but only for diagnosis: `status` is `unverified`, `valid` is `false`, and the metrics are under `diagnostics`. Do not use them for comparisons. One such store is enough to make the whole run unverified; `content_verified` in each row shows which questions are affected.
 
 `<docs_path>/.uploads.<store>.done` remembers which content was uploaded as which document. It is only a hint and is compared with the live store on every run. Without it, documents already in the store cannot be verified.
 
@@ -34,6 +34,7 @@ Before the first question, the runner checks every store the questions use. It m
 | 0 | `completed` | Every question got a complete answer |
 | 1 | `completed_with_errors` | Some rows have an error status |
 | 2 | `invalid` | No quality metrics; reasons are in `errors` |
+| 2 | `unverified` | A store has no `docs_path`; metrics only under `diagnostics` |
 
 Old results are removed at the start. While `summary.json` says `running`, or after an aborted run, `valid` is `false`.
 

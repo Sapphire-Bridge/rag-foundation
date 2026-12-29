@@ -28,7 +28,7 @@ Data Formats
 Outputs
 - `results.jsonl`: per-question row (run_id, bench, store, id, question, gold/pred, em/f1, refusal_ok/refusal_class, citation_hit/document_recall, citations with resolution, latency/total/wait ms, attempts, status, model_requested/model, metadata).
 - `results.csv`: tabular subset for quick review.
-- `summary.json`: run_id, status (`running`, `completed`, `completed_with_errors`, `invalid`), `valid`, `errors`, metrics and counts. Exit codes 0/1/2.
+- `summary.json`: run_id, status (`running`, `completed`, `completed_with_errors`, `invalid`, `unverified`), `valid`, `errors`, metrics and counts. Without `docs_path` a run is `unverified`: `valid` is false and the metrics are only under `diagnostics`. Exit codes 0/1/2.
 - Default output dir: `artifacts/benchmarks/<bench>/` unless `--out-dir` set.
 
 CLI Usage
