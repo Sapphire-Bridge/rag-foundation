@@ -4,6 +4,8 @@ import json
 from decimal import Decimal
 from types import SimpleNamespace
 
+import pytest
+
 from app.models import ChatHistory, ChatSession, QueryLog, User
 from app.routes import chat as chat_routes
 
@@ -57,6 +59,53 @@ def test_citation_frames_preserve_source_document_wire_format():
         "title": "Source title",
         "snippet": "Relevant excerpt",
     }
+
+
+def _citation_payload(citation: dict, stores: dict[str, int] | None = None) -> dict:
+    rag = SimpleNamespace(extract_citations_from_response=lambda _resp: [{"index": 0, "snippet": None, **citation}])
+    return _payload(next(chat_routes._citation_frames(rag, object(), stores)))
+
+
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        ("beta/policy.md", {"uri": "beta/policy.md", "filename": "policy.md"}),
+        ("beta\\policy.md", {"uri": "beta/policy.md", "filename": "policy.md"}),
+        ("files/policy.md", {"uri": "files/policy.md", "filename": "policy.md"}),
+        ("/srv/app/tmp/policy.md", {"filename": "policy.md"}),
+        ("C:\\internal\\policy.md", {"filename": "policy.md"}),
+        ("../secret/policy.md", {"filename": "policy.md"}),
+        ("gs://private-bucket/tenant-7/policy.pdf", {"filename": "policy.pdf"}),
+        ("https://host/internal/policy.pdf?token=abc", {"filename": "policy.pdf"}),
+        ("fileSearchStores/other-tenant/documents/abc", {}),
+        ("files/abc123", {}),
+        ("mock://document", {}),
+        ("", {}),
+        (None, {}),
+    ],
+)
+def test_citation_frame_adds_only_safe_source_reference(uri, expected):
+    payload = _citation_payload({"title": "policy", "uri": uri})
+
+    assert {key: payload[key] for key in ("uri", "filename") if key in payload} == expected
+    assert (payload["sourceId"], payload["title"]) == ("cit-0", "policy")
+
+
+@pytest.mark.parametrize(
+    ("citation", "stores", "expected"),
+    [
+        ({"store": "fileSearchStores/b"}, {"fileSearchStores/a": 1, "fileSearchStores/b": 2}, {"storeId": 2}),
+        ({"store": None}, {"fileSearchStores/a": 1}, {"storeId": 1}),
+        ({"store": None}, {"fileSearchStores/a": 1, "fileSearchStores/b": 2}, {}),
+        ({"store": "fileSearchStores/foreign"}, {"fileSearchStores/a": 1}, {"storeId": None}),
+        ({"store": None, "source_type": "web", "uri": "https://host/policy.md"}, {"fileSearchStores/a": 1}, {}),
+    ],
+)
+def test_citation_frame_names_only_queried_stores(citation, stores, expected):
+    payload = _citation_payload({"title": "policy", **citation}, stores)
+
+    assert {key: payload[key] for key in ("storeId", "filename") if key in payload} == expected
+    assert "foreign" not in json.dumps(payload)
 
 
 def test_finish_frame_exposes_frontend_usage_contract():

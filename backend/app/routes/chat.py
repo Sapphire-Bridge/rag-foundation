@@ -5,13 +5,14 @@ import datetime
 import json
 import logging
 import queue
+import re
 import threading
 import time
 import uuid
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, AsyncGenerator, Dict, Iterator, List, NamedTuple, Optional
+from typing import Any, AsyncGenerator, Dict, Iterator, List, Mapping, NamedTuple, Optional
 from fastapi import APIRouter, Body, Request, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.responses import StreamingResponse
@@ -674,8 +675,59 @@ def _estimated_cost_exceeds(
     return calc_query_cost(model, prompt_tokens, completion_tokens).total_cost_usd > remaining_budget_usd
 
 
-def _citation_frames(rag: Any, final_resp: Any) -> Iterator[str]:
-    """Map extracted citations to unchanged source-document SSE frames."""
+_URI_SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.-]+)://", re.IGNORECASE)
+_PROVIDER_RESOURCE_RE = re.compile(r"^(fileSearchStores|files|corpora|operations)/[^/.]+(/|$)")
+_FILE_LOCATION_SCHEMES = {"file", "gs", "s3", "http", "https"}
+
+
+def _source_reference(uri: Any) -> dict[str, str]:
+    """
+    Reduce a provider URI to what a client may see.
+
+    A relative path is passed on. From an absolute path or a storage location only the
+    file name remains. Provider resource names and unknown schemes are dropped.
+    """
+    if not isinstance(uri, str) or not uri.strip():
+        return {}
+    path = uri.strip().replace("\\", "/")
+    if _PROVIDER_RESOURCE_RE.match(path):
+        return {}
+    scheme = _URI_SCHEME_RE.match(path)
+    if scheme:
+        if scheme.group(1).lower() not in _FILE_LOCATION_SCHEMES:
+            return {}
+        path = re.split(r"[?#]", path, maxsplit=1)[0]
+    filename = path.rsplit("/", 1)[-1]
+    if not filename or filename in {".", ".."}:
+        return {}
+    is_internal = scheme or path.startswith("/") or re.match(r"^[a-z]:", path, re.IGNORECASE) or ".." in path.split("/")
+    return {"filename": filename} if is_internal else {"uri": path, "filename": filename}
+
+
+def _citation_store(citation: Mapping[str, Any], stores: Mapping[str, int]) -> dict[str, int | None]:
+    """
+    Name the queried store a citation belongs to.
+
+    `None` means that the provider named a store outside this request. The field is
+    missing if the store is unknown.
+    """
+    if citation.get("source_type") == "web":
+        return {}
+    fs_name = citation.get("store")
+    if fs_name:
+        return {"storeId": stores.get(fs_name)}
+    if len(stores) == 1:
+        return {"storeId": next(iter(stores.values()))}
+    return {}
+
+
+def _citation_frames(rag: Any, final_resp: Any, stores: Mapping[str, int] | None = None) -> Iterator[str]:
+    """
+    Map extracted citations to source-document SSE frames.
+
+    `sourceId` is only the position in this answer. `uri`, `filename` and `storeId` are
+    optional additions; `stores` maps the queried stores from provider name to ID.
+    """
     for c in rag.extract_citations_from_response(final_resp):
         payload = {
             "type": "source-document",
@@ -684,6 +736,10 @@ def _citation_frames(rag: Any, final_resp: Any) -> Iterator[str]:
             "title": c.get("title") or c.get("uri") or "Source",
             "snippet": c.get("snippet"),
         }
+        if c.get("source_type") != "web":
+            payload.update(_source_reference(c.get("uri")))
+        if stores:
+            payload.update(_citation_store(c, stores))
         yield f"data: {json.dumps(payload)}\n\n"
 
 
@@ -916,6 +972,7 @@ async def chat_stream(
         stores = require_stores_owned_by_user(db, store_ids, user_id)
         store_ids_for_cost: list[int] = [s.id for s in stores]
         fs_names: list[str] = [s.fs_name for s in stores]
+        store_ids_by_fs_name: dict[str, int] = {s.fs_name: s.id for s in stores}
         store_id_for_history: int | None = store_ids_for_cost[0] if store_ids_for_cost else None
 
         # Accept AssistantUI payload with messages OR our QueryRequest shape.
@@ -1298,7 +1355,7 @@ async def chat_stream(
             state.last_send = time.monotonic()
 
             if state.final_resp is not None:
-                for frame in _citation_frames(rag, state.final_resp):
+                for frame in _citation_frames(rag, state.final_resp, store_ids_by_fs_name):
                     yield frame
                     state.last_send = time.monotonic()
 
