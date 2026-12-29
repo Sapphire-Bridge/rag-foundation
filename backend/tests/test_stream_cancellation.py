@@ -162,6 +162,15 @@ def test_cancel_during_aclose_is_not_swallowed(_attempt: int, turns: int):
     assert closing.cancelled() == accepted, "cancellation of aclose() was swallowed"
 
 
+def _loop_factories() -> list[Any]:
+    factories: list[Any] = [pytest.param(asyncio.new_event_loop, id="asyncio")]
+    try:
+        import uvloop
+    except ImportError:  # pragma: no cover - optional on Windows
+        return factories
+    return [*factories, pytest.param(uvloop.new_event_loop, id="uvloop")]
+
+
 def _token_for_user_with_store(db: Session) -> str:
     user_id = next(_user_ids)
     db.add(User(id=user_id, email="stream@example.com", hashed_password="", is_active=True, email_verified=True))
@@ -194,6 +203,73 @@ def test_cancelled_route_stream_persists_no_success(session_factory, db_session,
 
     assert task.cancelled(), f"cancellation was swallowed after {frames}"
     assert frames in (["start", "text-start"], ["start", "text-start", "text-delta"])
+    assert db_session.query(ChatHistory).filter_by(role="assistant").count() == 0
+    assert db_session.query(QueryLog).count() == 0
+
+
+@pytest.mark.parametrize("loop_factory", _loop_factories())
+@pytest.mark.parametrize("delay", ["at_once", "same_turn", "next_turn"])
+@pytest.mark.parametrize("poll", range(1, 8))
+def test_cancel_during_any_real_disconnect_poll_is_not_swallowed(
+    session_factory, db_session, monkeypatch, loop_factory, poll, delay
+):
+    """Starlette cancels its own wait in is_disconnected(), which must not absorb a cancellation from outside."""
+    token = _token_for_user_with_store(db_session)
+    frames: list[str] = []
+    accepted: list[bool] = []
+    free_slots: list[int] = []
+
+    def stream(**_kwargs: Any) -> Iterator[Any]:
+        yield from (_chunk("1"), _chunk("2"), _chunk("3"))
+
+    rag = SimpleNamespace(ask_stream=stream, new_stream_ids=lambda: ("m", "t"))
+    monkeypatch.setattr(chat_routes, "get_rag_client", lambda: rag)
+
+    async def scenario() -> "asyncio.Task[None]":
+        loop = asyncio.get_running_loop()
+        semaphore = asyncio.Semaphore(1)
+        monkeypatch.setattr(chat_routes, "_stream_semaphore", semaphore)
+        polls = itertools.count(1)
+
+        def cancel() -> None:
+            accepted.append(task.cancel())
+
+        async def receive() -> dict[str, Any]:
+            if next(polls) == poll:
+                {
+                    "at_once": cancel,
+                    "same_turn": lambda: loop.call_soon(cancel),
+                    "next_turn": lambda: loop.call_soon(loop.call_soon, cancel),
+                }[delay]()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        async def consume() -> None:
+            response = await chat_routes.chat_stream(
+                Request({"type": "http", "method": "POST", "path": "/api/chat", "headers": []}, receive),
+                chat_routes.ChatRequest(question="q", storeIds=[1], messages=[]),
+                authorization=token,
+                session_factory=session_factory,
+            )
+            async for part in response.body_iterator:
+                data = str(part).removeprefix("data: ").strip()
+                frames.append(data if data == "[DONE]" else json.loads(data)["type"])
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait([task], timeout=WAIT_S)
+        async with asyncio.timeout(WAIT_S):
+            while semaphore.locked():
+                await asyncio.sleep(0)
+        free_slots.append(semaphore._value)
+        return task
+
+    with asyncio.Runner(loop_factory=loop_factory) as loop_runner:
+        task = loop_runner.run(scenario())
+
+    assert accepted == [True]
+    assert task.cancelled(), f"cancellation was swallowed after {frames}"
+    assert "finish" not in frames
+    assert free_slots == [1]
     assert db_session.query(ChatHistory).filter_by(role="assistant").count() == 0
     assert db_session.query(QueryLog).count() == 0
 
@@ -263,15 +339,6 @@ class _Producers:
 
     def alive(self) -> int:
         return sum(thread.is_alive() for thread in self.threads)
-
-
-def _loop_factories() -> list[Any]:
-    factories: list[Any] = [pytest.param(asyncio.new_event_loop, id="asyncio")]
-    try:
-        import uvloop
-    except ImportError:  # pragma: no cover - optional on Windows
-        return factories
-    return [*factories, pytest.param(uvloop.new_event_loop, id="uvloop")]
 
 
 def _chat_scope(token: str, body: bytes) -> dict[str, Any]:

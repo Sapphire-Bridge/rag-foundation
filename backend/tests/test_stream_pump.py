@@ -52,6 +52,7 @@ def _pump(
     req: _Request | None = None,
     state: Any = None,
     keepalive_interval: float | None = None,
+    slot: Any = None,
 ) -> AsyncGenerator[tuple[str, Any], None]:
     return chat_routes._pump_gemini_stream(
         cast(Request, req or _Request()),
@@ -63,6 +64,7 @@ def _pump(
         model="gemini-2.5-flash",
         keepalive_interval=keepalive_interval,
         state=state or chat_routes._StreamState(last_send=time.monotonic()),
+        slot=slot,
     )
 
 
@@ -230,6 +232,50 @@ def test_route_reports_backpressure_without_finish(session_factory, db_session, 
     assert frames[-1] == "[DONE]"
     assert not any(isinstance(f, dict) and f["type"] == "finish" for f in frames)
     assert db_session.query(ChatHistory).filter_by(role="assistant").count() == 0
+
+
+def test_producer_that_cannot_start_gives_its_slot_back(monkeypatch):
+    def refuse(_thread: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    async def scenario() -> int:
+        semaphore = asyncio.Semaphore(1)
+        await semaphore.acquire()
+        slot = chat_routes._StreamSlot(semaphore)
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", refuse)
+            with pytest.raises(RuntimeError, match="can't start new thread"):
+                await anext(_pump(lambda: iter(()), slot=slot))
+        slot.release()  # the request itself is finished
+        return semaphore._value
+
+    assert asyncio.run(scenario()) == 1
+
+
+def test_raw_stream_ends_every_event_with_a_blank_line(session_factory, db_session, monkeypatch):
+    """Without the blank line a client has to treat the last event as cut off."""
+    user_id = next(_user_ids)
+    db_session.add(User(id=user_id, email="raw@example.com", hashed_password="", is_active=True, email_verified=True))
+    db_session.commit()
+    db_session.add(Store(id=1, user_id=user_id, display_name="Store", fs_name="fileSearchStores/one"))
+    db_session.commit()
+    rag = SimpleNamespace(ask_stream=lambda **_kwargs: iter([_chunk("1")]), new_stream_ids=lambda: ("m", "t"))
+    monkeypatch.setattr(chat_routes, "get_rag_client", lambda: rag)
+
+    async def scenario() -> list[str]:
+        response = await chat_routes.chat_stream(
+            cast(Request, _Request()),
+            chat_routes.ChatRequest(question="q", storeIds=[1], messages=[]),
+            authorization=create_access_token(user_id=user_id),
+            session_factory=session_factory,
+        )
+        return [str(part) async for part in response.body_iterator]
+
+    parts = asyncio.run(scenario())
+
+    assert parts[-1] == "data: [DONE]\n\n"
+    assert json.loads(parts[-2].removeprefix("data: "))["type"] == "finish"
+    assert all(part.endswith("\n\n") and part.count("\n\n") == 1 for part in parts)
 
 
 @pytest.mark.parametrize("point", ["poll", "before_liveness_check", "after_liveness_check", "after_empty_read"])

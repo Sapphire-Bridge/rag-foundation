@@ -606,7 +606,7 @@ async def _pump_gemini_stream(
 
     try:
         while True:
-            if await req.is_disconnected():
+            if await _client_gone(req):
                 logging.info("Client disconnected mid-stream")
                 state.stream_failed = True
                 stop_event.set()
@@ -623,7 +623,7 @@ async def _pump_gemini_stream(
                     if producer_error is not None:
                         raise producer_error
                     return
-                if await req.is_disconnected():
+                if await _client_gone(req):
                     logging.info("Client disconnected mid-stream")
                     state.stream_failed = True
                     stop_event.set()
@@ -646,7 +646,7 @@ async def _pump_gemini_stream(
             if msg_type == "error":
                 raise data
             if msg_type == "chunk":
-                if await req.is_disconnected():
+                if await _client_gone(req):
                     logging.info("Client disconnected mid-stream")
                     state.stream_failed = True
                     stop_event.set()
@@ -673,6 +673,22 @@ def _estimated_cost_exceeds(
 ) -> bool:
     """Mid-stream budget check based on estimated token usage so far."""
     return calc_query_cost(model, prompt_tokens, completion_tokens).total_cost_usd > remaining_budget_usd
+
+
+async def _client_gone(req: Request) -> bool:
+    """
+    Whether the client has disconnected.
+
+    Starlette cancels its own wait inside this check. If the task is cancelled from outside
+    in that moment, the two merge and the check returns normally, so the request to cancel
+    has to be passed on here.
+    """
+    task = asyncio.current_task()
+    requests_before = task.cancelling() if task else 0
+    gone = await req.is_disconnected()
+    if task and task.cancelling() > requests_before:
+        raise asyncio.CancelledError()
+    return gone
 
 
 _URI_SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.-]+)://", re.IGNORECASE)
@@ -1163,7 +1179,7 @@ async def chat_stream(
             state.last_send = time.monotonic()
 
             while retry_count <= max_retries:
-                if await req.is_disconnected():
+                if await _client_gone(req):
                     logging.info("Client disconnected during stream")
                     state.stream_failed = True
                     break
