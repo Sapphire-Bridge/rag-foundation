@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
+import re
 import time
 import uuid
 import logging
@@ -237,6 +238,23 @@ def _extract_uploaded_file_id(op: Any) -> str | None:
         },
     )
     return None
+
+
+def _cited_store(context: Any) -> Optional[str]:
+    """
+    Provider name of the store a source comes from, or None if the provider does not say.
+
+    The SDK reports it in `file_search_store` or as a part of `document_name`, depending on
+    its version. If both are set and differ, the result matches no store.
+    """
+    store = getattr(context, "file_search_store", None)
+    document = getattr(context, "document_name", None)
+    names = {store} if isinstance(store, str) and store else set()
+    if isinstance(document, str) and (match := re.match(r"(fileSearchStores/[^/]+)/documents/", document)):
+        names.add(match.group(1))
+    if len(names) > 1:
+        return "conflicting stores"
+    return names.pop() if names else None
 
 
 class GeminiRag:
@@ -570,7 +588,7 @@ class GeminiRag:
                             "uri": getattr(rc, "uri", None),
                             "title": getattr(rc, "title", None),
                             "snippet": getattr(rc, "text", None),
-                            "store": getattr(rc, "file_search_store", None),
+                            "store": _cited_store(rc),
                         }
                     )
                     continue

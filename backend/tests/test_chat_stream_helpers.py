@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.models import ChatHistory, ChatSession, QueryLog, User
+from app.models import ChatHistory, ChatSession, Document, QueryLog, Store, User
 from app.routes import chat as chat_routes
 
 
@@ -69,6 +69,25 @@ def _citation_payload(citation: dict, stores: dict[str, int] | None = None) -> d
 @pytest.mark.parametrize(
     ("uri", "expected"),
     [
+        ("%2Fhome%2Fdemo%2Fa.md", {"filename": "a.md"}),
+        ("%252Fhome%252Fdemo%252Fa.md", {"filename": "a.md"}),
+        ("%2e%2e/demo/a.md", {"filename": "a.md"}),
+        ("%25252525252Fdemo", {}),
+        ("foo/a.md?tag=DEMO#x", {}),
+        ("foo/a.md%3Ftag=DEMO", {}),
+        ("a.md\nsecret", {}),
+        ("gs://bucket-demo", {}),
+        ("gs://bucket-demo/", {}),
+        ("gs%3A//bucket-demo/a.md", {"filename": "a.md"}),
+        ("custom://zone/a.md", {}),
+        ("custom:zone/a.md", {}),
+        ("file:/demo/a.md", {"filename": "a.md"}),
+        ("file:///demo/a.md", {"filename": "a.md"}),
+        ("\\\\server\\share\\dir\\a.md", {"filename": "a.md"}),
+        ("\\\\server\\share", {}),
+        ("~/private/a.md", {"filename": "a.md"}),
+        ("https://user:pw@host/a.md#frag", {"filename": "a.md"}),
+        ("https://host/v1/fileSearchStores/other-tenant", {}),
         ("beta/policy.md", {"uri": "beta/policy.md", "filename": "policy.md"}),
         ("beta\\policy.md", {"uri": "beta/policy.md", "filename": "policy.md"}),
         ("files/policy.md", {"uri": "files/policy.md", "filename": "policy.md"}),
@@ -95,9 +114,8 @@ def test_citation_frame_adds_only_safe_source_reference(uri, expected):
     ("citation", "stores", "expected"),
     [
         ({"store": "fileSearchStores/b"}, {"fileSearchStores/a": 1, "fileSearchStores/b": 2}, {"storeId": 2}),
-        ({"store": None}, {"fileSearchStores/a": 1}, {"storeId": 1}),
+        ({"store": None}, {"fileSearchStores/a": 1}, {}),  # not named by the provider, so not claimed
         ({"store": None}, {"fileSearchStores/a": 1, "fileSearchStores/b": 2}, {}),
-        ({"store": "fileSearchStores/foreign"}, {"fileSearchStores/a": 1}, {"storeId": None}),
         ({"store": None, "source_type": "web", "uri": "https://host/policy.md"}, {"fileSearchStores/a": 1}, {}),
     ],
 )
@@ -106,6 +124,101 @@ def test_citation_frame_names_only_queried_stores(citation, stores, expected):
 
     assert {key: payload[key] for key in ("storeId", "filename") if key in payload} == expected
     assert "foreign" not in json.dumps(payload)
+
+
+def test_source_from_another_store_is_left_out():
+    citations = [
+        {"index": 0, "title": "secret", "uri": "other/foreign.md", "snippet": "secret", "store": "fileSearchStores/x"},
+        {"index": 1, "title": "policy", "uri": "policy.md", "snippet": "own", "store": "fileSearchStores/a"},
+    ]
+    rag = SimpleNamespace(extract_citations_from_response=lambda _resp: citations)
+
+    frames = list(chat_routes._citation_frames(rag, object(), {"fileSearchStores/a": 1}))
+
+    assert [_payload(f)["sourceId"] for f in frames] == ["cit-1"]
+    assert "secret" not in "".join(frames)
+
+
+@pytest.mark.parametrize(
+    ("title", "uri", "expected"),
+    [
+        (None, "gs://bucket-demo/a.md?tag=DEMO", "a.md"),
+        (None, "docs/a.md", "a.md"),
+        (None, "gs://bucket-demo", "Source"),
+        ("", None, "Source"),
+        ("gs://bucket-demo/dir/a.md?tag=DEMO", None, "a.md"),
+        ("See gs://bucket-demo/dir", None, "Source"),
+        ("Read error in /srv/bucket-demo/a.md", None, "Source"),
+        ("/home/demo/a.md", None, "a.md"),
+        ("%2Fhome%2Fdemo%2Fa.md", None, "a.md"),
+        ("C:\\internal\\a.md", None, "a.md"),
+        ("custom:zone/a.md", None, "Source"),
+        ("foo/a.md?tag=DEMO", None, "Source"),
+        ("fileSearchStores/x/documents/y", None, "Source"),
+        # Ordinary titles stay as they are.
+        ("Quarterly report", "gs://bucket-demo/x.pdf", "Quarterly report"),
+        ("alpha/policy.md", None, "alpha/policy.md"),
+        ("Q&A: how much? 100%", None, "Q&A: how much? 100%"),
+        ("Pros/cons: which one?", None, "Pros/cons: which one?"),
+    ],
+)
+def test_citation_title_follows_the_same_rule_as_the_other_fields(title, uri, expected):
+    payload = _citation_payload({"title": title, "uri": uri})
+
+    assert payload["title"] == expected
+    assert "bucket-demo" not in json.dumps(payload) and "DEMO" not in json.dumps(payload)
+
+
+def test_web_source_is_marked_and_names_no_document():
+    payload = _citation_payload(
+        {"title": "policy.md", "uri": "https://host/policy.md?token=abc", "source_type": "web"},
+        {"fileSearchStores/a": 1},
+    )
+
+    assert payload["sourceType"] == "web"
+    assert not {"uri", "filename", "storeId"} & set(payload)
+    assert "token" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    ("uri", "names", "expected"),
+    [
+        ("gs://bucket/beta/policy.md", {"alpha/policy.md", "beta/policy.md"}, "beta/policy.md"),
+        ("gs://bucket/7/12/policy.md", {"alpha/policy.md", "beta/policy.md"}, None),
+        ("gs://bucket/7/12/policy.md", {"policy.md"}, "policy.md"),
+        ("notes: 1?.md", {"notes: 1?.md"}, "notes: 1?.md"),
+    ],
+)
+def test_known_document_name_is_recognized_in_a_provider_location(uri, names, expected):
+    rag = SimpleNamespace(extract_citations_from_response=lambda _resp: [{"index": 0, "title": "t", "uri": uri}])
+
+    payload = _payload(next(chat_routes._citation_frames(rag, object(), None, names.intersection)))
+
+    assert payload.get("uri") == expected
+    assert "bucket" not in json.dumps(payload)
+
+
+def test_document_names_come_only_from_the_queried_stores(session_factory, db_session):
+    for user_id in (881, 882):
+        db_session.add(User(id=user_id, email=f"names-{user_id}@example.com", hashed_password="", is_active=True))
+    db_session.commit()
+    for store_id, user_id in ((71, 881), (72, 882)):
+        db_session.add(Store(id=store_id, user_id=user_id, display_name="S", fs_name=f"fileSearchStores/{store_id}"))
+    db_session.commit()
+    gone = Document(store_id=71, filename="g.md", display_name="gone.md", size_bytes=1)
+    db_session.add_all(
+        [
+            Document(store_id=71, filename="p.md", display_name="own.md", size_bytes=1),
+            Document(store_id=72, filename="p.md", display_name="foreign.md", size_bytes=1),
+            gone,
+        ]
+    )
+    gone.soft_delete()
+    db_session.commit()
+
+    names = chat_routes._display_names(session_factory, [71], {"own.md", "foreign.md", "gone.md", "other.md"})
+
+    assert names == {"own.md"}
 
 
 def test_finish_frame_exposes_frontend_usage_contract():

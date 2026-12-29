@@ -5,26 +5,27 @@ import datetime
 import json
 import logging
 import queue
-import re
 import threading
 import time
 import uuid
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, AsyncGenerator, Dict, Iterator, List, Mapping, NamedTuple, Optional
+from typing import Any, AsyncGenerator, Callable, Collection, Dict, Iterator, List, Mapping, NamedTuple, Optional
 from fastapi import APIRouter, Body, Request, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.responses import StreamingResponse
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from ..telemetry import log_json
 from ..config import settings
 from ..metrics import token_usage_total
+from ..services.citations import candidate_names, public_source
 from ..services.gemini_rag import RETRYABLE_EXCEPTIONS, get_rag_client
 from ..genai import redact_llm_error
 from ..auth import get_authorization, get_current_user
 from ..db import get_db, get_session_factory
-from ..models import QueryLog, ChatHistory, ChatSession
+from ..models import QueryLog, ChatHistory, ChatSession, Document
 from ..costs import (
     QueryCostResult,
     acquire_budget_lock,
@@ -691,71 +692,45 @@ async def _client_gone(req: Request) -> bool:
     return gone
 
 
-_URI_SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.-]+)://", re.IGNORECASE)
-_PROVIDER_RESOURCE_RE = re.compile(r"^(fileSearchStores|files|corpora|operations)/[^/.]+(/|$)")
-_FILE_LOCATION_SCHEMES = {"file", "gs", "s3", "http", "https"}
+def _display_names(session_factory: sessionmaker, store_ids: List[int], candidates: Collection[str]) -> set[str]:
+    """Which of the candidates are names of documents in these stores, which the caller must own."""
+    db = session_factory()
+    try:
+        rows = db.query(Document.display_name).filter(
+            Document.store_id.in_(store_ids), Document.deleted_at.is_(None), Document.display_name.in_(candidates)
+        )
+        return {name for (name,) in rows}
+    except SQLAlchemyError as exc:
+        # The answer is complete and saved. Without the names, less of a source is shown.
+        logging.warning("Failed to look up cited documents", extra={"error_type": type(exc).__name__})
+        return set()
+    finally:
+        db.close()
 
 
-def _source_reference(uri: Any) -> dict[str, str]:
-    """
-    Reduce a provider URI to what a client may see.
-
-    A relative path is passed on. From an absolute path or a storage location only the
-    file name remains. Provider resource names and unknown schemes are dropped.
-    """
-    if not isinstance(uri, str) or not uri.strip():
-        return {}
-    path = uri.strip().replace("\\", "/")
-    if _PROVIDER_RESOURCE_RE.match(path):
-        return {}
-    scheme = _URI_SCHEME_RE.match(path)
-    if scheme:
-        if scheme.group(1).lower() not in _FILE_LOCATION_SCHEMES:
-            return {}
-        path = re.split(r"[?#]", path, maxsplit=1)[0]
-    filename = path.rsplit("/", 1)[-1]
-    if not filename or filename in {".", ".."}:
-        return {}
-    is_internal = scheme or path.startswith("/") or re.match(r"^[a-z]:", path, re.IGNORECASE) or ".." in path.split("/")
-    return {"filename": filename} if is_internal else {"uri": path, "filename": filename}
-
-
-def _citation_store(citation: Mapping[str, Any], stores: Mapping[str, int]) -> dict[str, int | None]:
-    """
-    Name the queried store a citation belongs to.
-
-    `None` means that the provider named a store outside this request. The field is
-    missing if the store is unknown.
-    """
-    if citation.get("source_type") == "web":
-        return {}
-    fs_name = citation.get("store")
-    if fs_name:
-        return {"storeId": stores.get(fs_name)}
-    if len(stores) == 1:
-        return {"storeId": next(iter(stores.values()))}
-    return {}
-
-
-def _citation_frames(rag: Any, final_resp: Any, stores: Mapping[str, int] | None = None) -> Iterator[str]:
+def _citation_frames(
+    rag: Any,
+    final_resp: Any,
+    stores: Mapping[str, int] | None = None,
+    find_names: Callable[[Collection[str]], Collection[str]] | None = None,
+) -> Iterator[str]:
     """
     Map extracted citations to source-document SSE frames.
 
-    `sourceId` is only the position in this answer. `uri`, `filename` and `storeId` are
-    optional additions; `stores` maps the queried stores from provider name to ID.
+    `sourceId` is only the position in this answer. `uri`, `filename`, `storeId` and
+    `sourceType` ("web") are optional. `stores` maps the queried stores from provider name
+    to ID, and `find_names` returns which of some names belong to documents in them.
+    Sources from other stores are left out.
     """
-    for c in rag.extract_citations_from_response(final_resp):
-        payload = {
-            "type": "source-document",
-            "sourceId": f"cit-{c['index']}",
-            "mediaType": "file",
-            "title": c.get("title") or c.get("uri") or "Source",
-            "snippet": c.get("snippet"),
-        }
-        if c.get("source_type") != "web":
-            payload.update(_source_reference(c.get("uri")))
-        if stores:
-            payload.update(_citation_store(c, stores))
+    citations = rag.extract_citations_from_response(final_resp)
+    candidates = {name for c in citations for name in candidate_names(c)}
+    known_names = find_names(candidates) if find_names and candidates else ()
+    for c in citations:
+        source = public_source(c, stores, known_names)
+        if source is None:
+            log_json(30, "chat_citation_from_other_store")
+            continue
+        payload = {"type": "source-document", "sourceId": f"cit-{c['index']}", "mediaType": "file", **source}
         yield f"data: {json.dumps(payload)}\n\n"
 
 
@@ -1371,7 +1346,12 @@ async def chat_stream(
             state.last_send = time.monotonic()
 
             if state.final_resp is not None:
-                for frame in _citation_frames(rag, state.final_resp, store_ids_by_fs_name):
+                for frame in _citation_frames(
+                    rag,
+                    state.final_resp,
+                    store_ids_by_fs_name,
+                    lambda names: _display_names(session_factory, store_ids_for_cost, names),
+                ):
                     yield frame
                     state.last_send = time.monotonic()
 

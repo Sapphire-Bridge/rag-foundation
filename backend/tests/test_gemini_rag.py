@@ -3,6 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import httpx
+import pytest
+from google.genai import types as sdk_types
 
 from app.services.gemini_rag import GeminiRag
 from app.genai import errors
@@ -70,6 +72,40 @@ class TestGeminiRag:
         assert citations[0]["title"] == "Test Doc"
         assert citations[0]["snippet"] == "Snippet text"
         assert citations[0]["store"] == "store1"
+
+    @pytest.mark.parametrize(
+        ("context", "store"),
+        [
+            ({"documentName": "fileSearchStores/b/documents/2"}, "fileSearchStores/b"),
+            ({"documentName": "projects/p/documents/2"}, None),
+            ({}, None),
+        ],
+    )
+    def test_store_is_read_from_the_installed_sdk_type(self, context, store):
+        """The real SDK drops unknown fields, so a hand-made double would hide a missing one."""
+        chunk = {"retrievedContext": {"title": "policy.md", "text": "x", **context}}
+        response = sdk_types.GenerateContentResponse.model_validate(
+            {"candidates": [{"groundingMetadata": {"groundingChunks": [chunk]}}]}
+        )
+
+        assert [c["store"] for c in GeminiRag.extract_citations_from_response(response)] == [store]
+
+    def test_conflicting_store_fields_match_no_store(self):
+        context = SimpleNamespace(
+            title="t",
+            uri=None,
+            text="x",
+            file_search_store="fileSearchStores/a",
+            document_name="fileSearchStores/b/documents/2",
+        )
+        chunk = SimpleNamespace(retrieved_context=context)
+        response = SimpleNamespace(
+            candidates=[SimpleNamespace(grounding_metadata=SimpleNamespace(grounding_chunks=[chunk]))]
+        )
+
+        store = GeminiRag.extract_citations_from_response(response)[0]["store"]
+
+        assert store and store not in ("fileSearchStores/a", "fileSearchStores/b")
 
     def test_extract_citations_logs_warning_on_parsing_error(self, caplog):
         """Verify logging when citation parsing fails."""
