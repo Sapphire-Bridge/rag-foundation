@@ -192,6 +192,29 @@ def test_version_in_a_file_name_is_not_its_extension(tmp_path, named_documents, 
     assert [(row["status"], row["citation_hit"]) for row in bench.rows()] == [("ok", hit)]
 
 
+def test_conflicting_title_path_does_not_confirm_archive_uri(tmp_path, named_documents):
+    """The title fits both files in the HR folder, the URI only the one in the archive."""
+    title, gold = "Policies (2026)/HR/salary.v2", "Archive/salary.v2.md"
+    files = {gold: "42", f"{title}.pdf": "22", f"{title}.txt": "11"}
+    find_names = named_documents(files)
+    backend = FakeBackend()
+
+    def reply(_question: str, _store_id: int) -> str:
+        source = {"title": title, "uri": gold, "store": backend.stores[0]["fs_name"]}
+        return answer("42", source, stores=backend.store_map(), find_names=find_names)
+
+    backend.reply = reply
+    bench = Bench(tmp_path, [_question(answer="42", gold_docs=[gold])], files)
+
+    summary = bench.run(backend)
+
+    assert summary["valid"] is True
+    (row,) = bench.rows()
+    assert row["status"] == "ok"
+    assert [citation["store_confirmed"] for citation in row["citations"]] == [True]
+    assert (row["citation_hit"], row["document_recall"]) == (0, 0.0)
+
+
 @pytest.mark.parametrize(
     ("files", "title", "hit"),
     [

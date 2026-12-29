@@ -153,6 +153,12 @@ def _is_same_name(reference: str, name: str) -> bool:
     return ref == key or bool(dot) and ref == stem and not _DOCUMENT_EXTENSION_RE.search(ref)
 
 
+def _is_end_of(reference: str, name: str) -> bool:
+    """Whether a document name ends with a reference, by whole folders."""
+    ref, key = _document_key(reference), _document_key(name)
+    return _is_same_name(ref, "/".join(key.split("/")[-len(ref.split("/")) :]))
+
+
 def _filename(path: str) -> str:
     return path.rsplit("/", 1)[-1]
 
@@ -250,10 +256,15 @@ def _public_title(title: Any, reference: Mapping[str, str], known_names: Optiona
     if location and location[1]:  # a storage location with a file name of its own
         named = _public_reference(title, names)
         return named.get("uri") or named["filename"], False
+    meant: list[str] = []
     for possible in _possible_names(title):
         same = [possible] if possible in names else [name for name in names if _is_same_name(possible, name)]
         if len(same) == 1:
             return same[0], False
+        meant += same
+    uri = reference.get("uri") or reference.get("filename")
+    if uri and meant and not any(_is_end_of(uri, name) for name in meant):
+        return fallback, True  # the title fits several documents, but not the one of the URI
     return fallback, _contradicts(title, reference.get("filename"), known_names)
 
 
