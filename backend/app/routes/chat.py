@@ -482,16 +482,30 @@ async def _pump_gemini_stream(
 
     Transport only: SSE frame formatting, budget accounting and persistence
     stay in the caller so the wire contract remains in one place.
+
+    The event loop never waits on the thread directly: the producer wakes it
+    through `data_ready`/`producer_done`, so other requests keep running.
     """
+    loop = asyncio.get_running_loop()
     chunk_queue: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=20)
+    data_ready = asyncio.Event()
+    producer_done = asyncio.Event()
     stop_event = threading.Event()
     producer_error: Exception | None = None
+
+    def _signal(event: asyncio.Event) -> None:
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            # The loop closed while the SDK call was still running; nobody is waiting.
+            pass
 
     def _put_nowait(msg: tuple[str, Any]) -> None:
         try:
             chunk_queue.put_nowait(msg)
         except queue.Full:
             pass
+        _signal(data_ready)
 
     def run_stream_in_thread() -> None:
         nonlocal producer_error
@@ -512,10 +526,13 @@ async def _pump_gemini_stream(
                     stop_event.set()
                     _put_nowait(("error", producer_error))
                     return
+                _signal(data_ready)
             _put_nowait(("done", None))
         except Exception as e:
             producer_error = e
             _put_nowait(("error", e))
+        finally:
+            _signal(producer_done)
 
     stream_thread = threading.Thread(target=run_stream_in_thread, daemon=True)
     stream_thread.start()
@@ -528,10 +545,14 @@ async def _pump_gemini_stream(
                 stop_event.set()
                 yield ("disconnect", None)
                 return
+            # Clear and check liveness before reading, so neither a wake-up nor a final
+            # message that arrives in between can be lost.
+            data_ready.clear()
+            producer_alive = stream_thread.is_alive()
             try:
-                msg_type, data = chunk_queue.get(timeout=0.1)
+                msg_type, data = chunk_queue.get_nowait()
             except queue.Empty:
-                if not stream_thread.is_alive():
+                if not producer_alive:
                     if producer_error is not None:
                         raise producer_error
                     return
@@ -545,6 +566,11 @@ async def _pump_gemini_stream(
                     now = time.monotonic()
                     if now - state.last_send >= keepalive_interval:
                         yield ("keepalive", now)
+                try:
+                    # The timeout keeps disconnect and keepalive checks running.
+                    await asyncio.wait_for(data_ready.wait(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    pass
                 continue
 
             if msg_type == "done":
@@ -561,8 +587,9 @@ async def _pump_gemini_stream(
                 yield ("chunk", data)
     finally:
         stop_event.set()
-        stream_thread.join(timeout=1.0)
-        if stream_thread.is_alive():
+        try:
+            await asyncio.wait_for(producer_done.wait(), timeout=1.0)
+        except asyncio.TimeoutError:
             logging.warning("Stream thread still running after cancel")
 
 
