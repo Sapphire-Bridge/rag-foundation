@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -237,6 +238,55 @@ def test_upload_polling_survives_429_and_503_without_a_second_upload(tmp_path, m
 
     assert api_client(handler).upload_and_poll(1, doc, max_mb=25) is True
     assert (len(uploads), waits) == (1, [30.0, 2.0, 2.0])
+
+
+def _polling(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *polls: httpx.Response) -> tuple[Any, Path, list[float]]:
+    waits: list[float] = []
+    monkeypatch.setattr(run_benchmark.time, "sleep", waits.append)
+    doc = tmp_path / "policy.md"
+    doc.write_text("body")
+    remaining = iter(polls)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return next(remaining)
+        return httpx.Response(200, json={"op_id": "doc-1", "document_id": 1})
+
+    return api_client(handler), doc, waits
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "requests", "expected_waits"),
+    [(None, 3, [2.0, 2.0]), ("70", 3, [70.0, 70.0]), ("100", 2, [100.0]), ("200", 1, [])],
+)
+def test_upload_polling_gives_up_after_the_usual_retries(tmp_path, monkeypatch, retry_after, requests, expected_waits):
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    busy = [httpx.Response(503, headers=headers) for _ in range(requests)]
+    client, doc, waits = _polling(monkeypatch, tmp_path, *busy)  # one more request would fail with StopIteration
+
+    with pytest.raises(httpx.HTTPStatusError, match="503"):
+        client.upload_and_poll(1, doc, max_mb=25)
+
+    assert waits == expected_waits
+
+
+def test_waiting_for_the_index_is_no_retry(tmp_path, monkeypatch):
+    running = [httpx.Response(200, json={"status": "RUNNING"}) for _ in range(10)]
+    busy = [httpx.Response(503), httpx.Response(503)]
+    done = httpx.Response(200, json={"status": "DONE"})
+    client, doc, waits = _polling(monkeypatch, tmp_path, *busy, *running, *[httpx.Response(429)] * 2, done)
+
+    assert client.upload_and_poll(1, doc, max_mb=25) is True
+    assert waits == [2.0] * 14
+
+
+def test_upload_polling_does_not_wait_beyond_its_own_limit(tmp_path, monkeypatch):
+    client, doc, waits = _polling(monkeypatch, tmp_path, httpx.Response(429, headers={"Retry-After": "60"}))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        client.upload_and_poll(1, doc, max_mb=25, poll_timeout_s=30)
+
+    assert waits == []
 
 
 # --- Sample benchmark ---

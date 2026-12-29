@@ -3,17 +3,29 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import sys
 import threading
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator, Callable
 
 import httpx
 import pytest
 
-from tests.fixtures.benchmark import BENCHMARK_DIR, DONE, FINISH, Bench, FakeBackend, answer, delta, load
+from tests.fixtures.benchmark import (
+    BENCHMARK_DIR,
+    DONE,
+    FINISH,
+    Bench,
+    FakeBackend,
+    answer,
+    delta,
+    load,
+    source_frames,
+)
 
 runner = load("run_benchmark")
 QUALITY = ("em", "f1", "citation_hit_rate", "refusal_rate")
@@ -56,6 +68,18 @@ FOREIGN = "fileSearchStores/foreign"
         pytest.param(["report.v2.md"], "report.v2.md", {"title": "report.v2.pdf"}, 0, id="v2-pdf-not-in-store"),
         pytest.param(["policy.md"], "policy.md", {"title": "policy.md.bak"}, 0, id="backup-not-in-store"),
         pytest.param(["policy.md"], "policy.md", {"title": "policy.md", "store": FOREIGN}, 0, id="foreign-store"),
+        pytest.param(["policy.md"], "policy.md", {"title": "policy.md", "web": True}, 0, id="web-source"),
+        pytest.param(["policy.md"], "policy.md", {"uri": "https://host/policy.md", "web": True}, 0, id="web-uri"),
+        pytest.param(
+            SAME_NAME, "alpha/policy.md", {"title": "alpha/policy.md", "uri": "gs://b/beta/policy.md"}, 0, id="gs-other"
+        ),
+        pytest.param(SAME_NAME, "beta/policy.md", {"title": "policy", "uri": "gs://b/beta/policy.md"}, 1, id="gs-path"),
+        pytest.param(["policy.md"], "policy.md", {"title": "wrong.markdown", "uri": "policy.md"}, 0, id="long-ext"),
+        pytest.param(["policy.md"], "policy.md", {"title": "Section A.B", "uri": "policy.md"}, 1, id="dotted-heading"),
+        pytest.param(["policy.md"], "policy.md", {"uri": "gs://bucket/7/12/policy.md"}, 1, id="no-title"),
+        pytest.param(
+            ["policy.md"], "policy.md", {"title": "gs://b/7/policy.md", "uri": "gs://b/7/policy.md"}, 1, id="uri-title"
+        ),
         pytest.param(["cit-0.md"], "cit-0.md", {"title": "unrelated"}, 0, id="positional-id"),
         pytest.param(["source.md"], "source.md", {}, 0, id="placeholder-title"),
         pytest.param(["a/Plan.md", "b/plan.md"], "a/Plan.md", {"title": "Plan.md"}, 0, id="collision-after-lowercase"),
@@ -66,7 +90,7 @@ FOREIGN = "fileSearchStores/foreign"
 )
 def test_citation_hit_needs_exactly_one_document(tmp_path, files, gold, source, hit):
     backend = FakeBackend()
-    backend.reply = lambda _q, _s: answer("14", source, stores=backend.store_map())
+    backend.reply = lambda _q, _s: answer("14", source, stores=backend.store_map(), names=files)
     bench = Bench(tmp_path, [_question(gold_docs=[gold])], {name: name for name in files})
 
     summary = bench.run(backend)
@@ -112,6 +136,33 @@ def test_one_of_two_gold_documents_is_half_the_recall(tmp_path):
     assert (summary["citation_hit_rate"], summary["document_recall"]) == (1.0, 0.5)
 
 
+def test_source_in_the_queried_store_is_recognized_through_the_sdk_field(tmp_path):
+    backend = FakeBackend()
+    backend.reply = lambda _q, _s: answer(
+        "14", {"title": "a.md", "store": backend.stores[0]["fs_name"]}, stores=backend.store_map()
+    )
+    bench = Bench(tmp_path, [_question(gold_docs=["a.md"])], {"a.md": "a"})
+
+    confirmed = bench.run(backend)
+    assert (confirmed["citation_hit_rate"], confirmed["citation_store_unconfirmed_count"]) == (1, 0)
+    assert bench.rows()[0]["citations"][0]["storeId"] == 1
+
+    backend.reply = lambda _q, _s: answer("14", {"title": "a.md"}, stores=backend.store_map())
+    unconfirmed = bench.run(backend)
+    assert (unconfirmed["citation_hit_rate"], unconfirmed["citation_store_unconfirmed_count"]) == (1, 1)
+    assert "storeId" not in bench.rows()[0]["citations"][0]
+
+
+def test_recall_counts_the_gold_documents_of_failed_questions(tmp_path):
+    complete = answer("14", {"title": "a.md"})
+    backend = FakeBackend(reply=lambda q, _s: complete if q == "question 1" else complete.replace(DONE, ""))
+    questions = [_question(1, gold_docs=["a.md"]), _question(2, gold_docs=["a.md"])]
+
+    summary = Bench(tmp_path, questions, {"a.md": "a"}).run(backend)
+
+    assert (summary["document_recall"], summary["citation_hit_rate"], summary["gold_docs_count"]) == (0.5, 0.5, 2)
+
+
 # --- Stores ---
 
 THREE_DOCS = {"a.md": "a", "b.md": "b", "sub/c.md": "c"}
@@ -153,16 +204,148 @@ def test_fresh_database_with_the_same_store_id_gets_its_own_uploads(tmp_path):
     assert summary["status"] == "completed"
 
 
-def test_marker_without_proof_is_not_trusted(tmp_path):
+def test_documents_without_a_checksum_stay_unproven_whatever_a_local_marker_says(tmp_path):
     bench = Bench(tmp_path, [_question()], THREE_DOCS)
-    (bench.docs / ".uploads.bench.done").write_text("ok")
-    empty = FakeBackend()
-    summary = bench.run(empty)
-    assert len(empty.uploads) == 3
-    assert summary["status"] == "completed"
+    backend = FakeBackend()
+    bench.run(backend)
+    entries = {
+        d["display_name"]: {**{k: d[k] for k in ("id", "created_at", "size_bytes")}, "sha256": d["content_sha256"]}
+        for d in backend.documents
+    }
+    for name in (".uploads.bench.done", ".uploads.bench-sample.done"):
+        (bench.docs / name).write_text(json.dumps({"stores": {backend.stores[0]["fs_name"]: entries}}))
+    for document in backend.documents:
+        document["content_sha256"] = None
 
-    (bench.docs / ".uploads.bench.done").write_text("ok")
-    _assert_invalid(bench, bench.run(empty), *["unverified_document"] * 3)
+    _assert_invalid(bench, bench.run(backend), *["unverified_document"] * 3)
+    assert len(backend.uploads) == 3
+
+
+def test_run_leaves_no_files_in_the_document_folder(tmp_path):
+    bench = Bench(tmp_path, [_question()], THREE_DOCS)
+    bench.run(FakeBackend())
+
+    assert sorted(p.relative_to(bench.docs).as_posix() for p in bench.docs.rglob("*") if p.is_file()) == [*THREE_DOCS]
+
+
+def test_file_changed_between_check_and_upload_is_noticed(tmp_path):
+    bench = Bench(tmp_path, [_question()], THREE_DOCS)
+    backend = FakeBackend()
+
+    def change_the_next_file(name: str) -> None:
+        if name == "a.md":
+            (bench.docs / "b.md").write_text("x")
+
+    backend.on_upload = change_the_next_file
+
+    _assert_invalid(bench, bench.run(backend), "changed_document")
+    assert backend.documents[1]["content_sha256"] == hashlib.sha256(b"x").hexdigest()
+    assert backend.chats == []
+
+
+def _add(backend: FakeBackend) -> None:
+    backend.add_document(1, "new.md", content=b"new")
+
+
+def _replace(backend: FakeBackend) -> None:
+    backend.documents[0]["store_id"] = -1
+    backend.add_document(1, "a.md", content=b"other")
+
+
+def _remove(backend: FakeBackend) -> None:
+    backend.documents[0]["store_id"] = -1
+
+
+@pytest.mark.parametrize("change", [_add, _replace, _remove])
+@pytest.mark.parametrize("moment", ["after_check", "during_questions"])
+@pytest.mark.parametrize("fields", [{}, {"gold_docs": ["b.md"]}])
+def test_store_that_changes_after_its_check_invalidates_the_run(tmp_path, change, moment, fields):
+    backend = FakeBackend()
+
+    def reply(_question: str, _store: int) -> str:
+        if moment == "during_questions":
+            change(backend)
+        return answer("14", {"title": "b.md"})
+
+    backend.reply = reply
+    if moment == "after_check":
+        # The first list is taken before the uploads, the second one is the check.
+        backend.after_list = lambda number: change(backend) if number == 2 else None
+    bench = Bench(tmp_path, [_question(**fields)], THREE_DOCS)
+
+    summary = bench.run(backend)
+
+    assert (summary["status"], summary["valid"], summary["content_verified"]) == ("invalid", False, False)
+    assert [e["code"] for e in summary["errors"]] == ["store_changed"]
+    assert not set(QUALITY) & set(summary)
+    assert summary["diagnostics"]["count"] == 1
+    assert [row["content_verified"] for row in bench.rows()] == [False]
+    assert runner.exit_code(summary) == 2
+
+
+def test_store_that_cannot_be_checked_after_the_questions_invalidates_the_run(tmp_path, monkeypatch):
+    backend = FakeBackend(reply=lambda _q, _s: answer("14"))
+    handle = backend.handle
+
+    def fail_later(request: httpx.Request) -> httpx.Response:
+        if backend.chats and "/documents/" in request.url.path:
+            return httpx.Response(401)
+        return handle(request)
+
+    monkeypatch.setattr(backend, "handle", fail_later)
+    summary = Bench(tmp_path, [_question()], THREE_DOCS).run(backend)
+
+    assert (summary["valid"], [e["code"] for e in summary["errors"]]) == (False, ["backend_error"])
+
+
+@pytest.mark.parametrize("value", ["", "  ", None])
+@pytest.mark.parametrize("key", ["docs_path", "docs_path_per_store"])
+def test_empty_path_never_means_the_current_folder(tmp_path, monkeypatch, key, value):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "private.md").write_text("private")
+    monkeypatch.chdir(elsewhere)
+    backend = FakeBackend(reply=lambda _q, _s: answer("14"))
+    side = key == "docs_path_per_store"
+    options = {key: {"side": value} if side else value}
+    bench = Bench(tmp_path, [_question(store="side" if side else None)], {"a.md": "a"}, options)
+
+    _assert_invalid(bench, bench.run(backend), "store_empty")
+    assert backend.uploads == []
+
+
+def _one_store_with_two_names(tmp_path: Path, order: int, side_path: Path | None) -> tuple[Bench, FakeBackend]:
+    """The default store and the numeric ID 1 are the same store."""
+    backend = FakeBackend(reply=lambda _q, _s: answer("14"))
+    backend.stores.append({"id": 1, "display_name": "bench", "fs_name": "fileSearchStores/one"})
+    questions = [_question(1), _question(2, store=1)][::order]
+    options = {"docs_path_per_store": {"1": str(side_path)}} if side_path else {}
+    return Bench(tmp_path, questions, THREE_DOCS, options), backend
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_contradicting_paths_for_one_store_are_rejected_in_any_order(tmp_path, order):
+    side = tmp_path / "side"
+    side.mkdir()
+    (side / "x.md").write_text("x")
+    bench, backend = _one_store_with_two_names(tmp_path, order, side)
+
+    _assert_invalid(bench, bench.run(backend), "conflicting_docs_path")
+    assert backend.uploads == []
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("same_path", [True, False])
+def test_second_name_of_a_store_shares_its_proof_in_any_order(tmp_path, order, same_path):
+    docs = tmp_path / "docs"
+    bench, backend = _one_store_with_two_names(tmp_path, order, docs / "sub" / ".." if same_path else None)
+
+    summary = bench.run(backend)
+
+    assert (summary["status"], summary["content_verified"]) == ("completed", True)
+    assert [row["content_verified"] for row in bench.rows()] == [True, True]
+    assert {row["store_display_name"] for row in bench.rows()} == {"bench"}
+    assert backend.uploads == ["a.md", "b.md", "sub/c.md"]
 
 
 def test_changed_file_invalidates_the_run(tmp_path):
@@ -337,6 +520,19 @@ BACKPRESSURE = 'data: {"type": "error", "code": "stream_backpressure", "status":
         pytest.param(delta("14") + BACKPRESSURE + DONE, "sse_error_stream_backpressure", id="backpressure"),
         pytest.param(delta("14") + BACKPRESSURE + FINISH + DONE, "sse_error_stream_backpressure", id="error-first"),
         pytest.param(FINISH + delta("14") + DONE, "sse_order_error", id="delta-after-finish"),
+        pytest.param(delta("14") + FINISH[:-1] + DONE, "sse_parse_error", id="no-blank-line-before-done"),
+        pytest.param(delta("14") + FINISH + DONE[:-1], "incomplete_stream", id="cut-off-done"),
+        pytest.param(delta("14") + FINISH + DONE[:-2], "incomplete_stream", id="done-without-line-end"),
+        pytest.param(delta("14") + FINISH[:-1], "incomplete_stream", id="cut-off-finish"),
+        pytest.param(
+            delta("14") + 'data: {"delta": " 15"}\n\n' + FINISH + DONE, "sse_parse_error", id="delta-without-type"
+        ),
+        pytest.param(delta("14") + 'data: {"type": 7}\n\n' + FINISH + DONE, "sse_parse_error", id="type-no-text"),
+        pytest.param(
+            delta("14") + 'data: {"type": "source-document", "title": ["a.md"]}\n\n' + FINISH + DONE,
+            "sse_parse_error",
+            id="damaged-source",
+        ),
         pytest.param(
             delta("14") + 'data: {"type": "finish", "finishReason": "length"}\n\n' + DONE, "finish_length", id="cut-off"
         ),
@@ -355,7 +551,7 @@ def test_incomplete_stream_is_an_error_without_points(tmp_path, body, status):
     assert (summary["citation_hit_rate"], summary["refusal_rate"]) == (0, 0)
     assert (first["em"], first["f1"], first["citation_hit"], second["refusal_ok"]) == (0, 0, 0, 0)
     assert (first["status"], second["status"]) == (status, status)
-    if "14" in body.split(FINISH)[0]:
+    if "14" in body.split(FINISH.strip())[0]:
         assert first["pred_answer"] == "14"  # kept for diagnosis
     assert runner.exit_code(summary) == 1
     assert len(backend.chats) == 2, "an error inside the stream must not be retried"
@@ -376,6 +572,69 @@ def test_complete_control_stream_scores_fully(tmp_path):
     summary = bench.run(FakeBackend(reply=lambda _q, _s: ": keepalive 1\n\n" + answer("14")))
 
     assert (summary["em"], summary["f1"], summary["error_rate"]) == (1.0, 1.0, 0)
+
+
+def test_data_lines_of_one_event_belong_together(tmp_path):
+    finish = "event: message\n" + FINISH.strip().replace(", ", ",\ndata: ", 1) + "\n\n"
+    assert finish.count("data:") == 2
+    body = delta("14").replace("data: ", "data:") + ": keepalive\n\n" + finish + DONE
+    bench = Bench(tmp_path, [_question()], {"a.md": "a"})
+
+    summary = bench.run(FakeBackend(reply=lambda _q, _s: body.replace("\n", "\r\n")))
+
+    assert (bench.rows()[0]["status"], summary["em"]) == ("ok", 1.0)
+
+
+class _HangingStream(httpx.AsyncByteStream):
+    """Sends `body`, and then hangs while it is read further or closed."""
+
+    def __init__(self, body: str, hang_on_close: bool = False) -> None:
+        self._body = body
+        self._hang_on_close = hang_on_close
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._body.encode()
+        await asyncio.Event().wait()
+
+    async def aclose(self) -> None:
+        if self._hang_on_close:
+            await asyncio.Event().wait()
+
+
+def test_timeout_keeps_text_and_citations_without_points(tmp_path):
+    received = delta("14") + source_frames({"title": "a.md"}, stores={})
+    backend = FakeBackend(reply=lambda _q, _s: httpx.Response(200, stream=_HangingStream(received)))
+    bench = Bench(tmp_path, [_question(gold_docs=["a.md"])], {"a.md": "a"})
+
+    summary = bench.run(backend, timeout=0.2)
+
+    row = bench.rows()[0]
+    assert (row["status"], row["pred_answer"]) == ("timeout", "14")
+    assert [(c["title"], c["resolution"]) for c in row["citations"]] == [("a.md", "resolved")]
+    assert (row["em"], row["citation_hit"], row["document_recall"]) == (0, 0, 0)
+    assert (summary["em"], summary["citation_hit_rate"], summary["document_recall"]) == (0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("code", "body", "status"),
+    [
+        (200, answer("14"), "ok"),
+        (200, delta("14") + "data: 7\n\n", "sse_parse_error"),
+        (400, "", "http_error_400"),
+    ],
+)
+def test_hanging_close_does_not_change_the_outcome(tmp_path, monkeypatch, code, body, status):
+    monkeypatch.setattr(runner, "CLOSE_TIMEOUT_S", 0.2)
+    backend = FakeBackend(reply=lambda _q, _s: httpx.Response(code, stream=_HangingStream(body, hang_on_close=True)))
+    bench = Bench(tmp_path, [_question()], {"a.md": "a"})
+
+    bench.run(backend, timeout=30)
+
+    row = bench.rows()[0]
+    assert row["status"] == status
+    assert row["pred_answer"] == ("14" if body else "")
+    assert row["total_ms"] - row["latency_ms"] >= 150, "closing is not part of the latency"
+    assert row["total_ms"] < 5000
 
 
 def test_exit_code_tells_complete_faulty_and_invalid_runs_apart():
@@ -465,6 +724,32 @@ def test_chat_retries_are_bounded_and_follow_retry_after(tmp_path, waits, codes,
     assert summary["error_rate"] == (0 if status == "ok" else 1)
 
 
+def test_retry_budget_covers_all_waits_of_a_request_together(tmp_path, waits, monkeypatch):
+    backend = FakeBackend(reply=_codes(429, 429, 200, headers={"Retry-After": "1"}))
+    client = backend.client()
+    client.retry_budget_s = 1.7
+    monkeypatch.setattr(backend, "client", lambda: client)
+    bench = Bench(tmp_path, [_question()], {"a.md": "a"})
+
+    bench.run(backend)
+
+    assert (bench.rows()[0]["status"], len(backend.chats), waits) == ("http_error_429", 2, [1.0])
+
+
+def test_latency_covers_only_complete_answers(tmp_path):
+    backend = FakeBackend(reply=lambda q, _s: delta("14") if q == "question 3" else answer("14"))
+    bench = Bench(tmp_path, [_question(i) for i in (1, 2, 3)], {"a.md": "a"})
+    bench.run(backend)
+    rows = bench.rows()
+    for row, latency in zip(rows, (100.0, 200.0, 10_000.0)):
+        row["latency_ms"] = row["total_ms"] = latency
+
+    summary = runner._summarize(rows)
+
+    assert (summary["avg_latency_ms"], summary["p95_latency_ms"]) == (150, pytest.approx(195))
+    assert summary["avg_total_ms"] == pytest.approx(10_300 / 3)
+
+
 @pytest.mark.parametrize(("timeout", "expected"), [(None, 60.0), (7, 7)])
 def test_timeout_is_effective_by_default(tmp_path, monkeypatch, timeout, expected):
     seen: list[Any] = []
@@ -522,18 +807,68 @@ def test_unusable_question_file_is_invalid(tmp_path, questions, code):
     _assert_invalid(bench, bench.run(FakeBackend()), code)
 
 
-def test_command_line_reports_invalid_start_and_clears_old_results(tmp_path, monkeypatch):
+@pytest.fixture
+def start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., dict[str, Any]]:
+    """Run main() in a folder with old results and return the new summary."""
     out = tmp_path / "out"
     out.mkdir()
     (out / "results.jsonl").write_text("{}\n")
-    (out / "summary.json").write_text('{"em": 1.0}')
-    monkeypatch.setattr(runner.httpx, "post", lambda *_a, **_k: httpx.Response(401, request=httpx.Request("POST", "/")))
-    config = str(BENCHMARK_DIR / "benchmarks.yml")
-    monkeypatch.setattr(sys, "argv", ["bench", "--config", config, "--email", "you@example.com", "--out-dir", str(out)])
+    (out / "results.csv").write_text("id\n")
+    (out / "summary.json").write_text('{"valid": true, "em": 1.0}')
 
-    assert runner.main() == 2
+    def run(*arguments: str, config: Any = None) -> dict[str, Any]:
+        path = BENCHMARK_DIR / "benchmarks.yml"
+        if config is not None:
+            path = tmp_path / "benchmarks.yml"
+            path.write_text(config if isinstance(config, str) else json.dumps(config))
+        monkeypatch.setattr(sys, "argv", ["bench", "--config", str(path), "--out-dir", str(out), *arguments])
+        assert runner.main() == 2
+        assert not (out / "results.jsonl").exists() and not (out / "results.csv").exists()
+        summary = json.loads((out / "summary.json").read_text())
+        assert (summary["status"], summary["valid"]) == ("invalid", False)
+        assert "em" not in summary
+        return summary
 
-    summary = json.loads((out / "summary.json").read_text())
-    assert (summary["valid"], summary["errors"][0]["code"]) == (False, "auth_failed")
-    assert not {"em"} & set(summary)
-    assert not (out / "results.jsonl").exists()
+    return run
+
+
+TOKEN = ("--token", "test")
+SAMPLE = {"display_name": "bench", "questions": "questions.jsonl"}
+
+
+@pytest.mark.parametrize(
+    ("arguments", "config", "code"),
+    [
+        pytest.param((), None, "auth_missing", id="no-auth"),
+        pytest.param((*TOKEN, "--bench", "unknown"), None, "invalid_config", id="unknown-bench"),
+        pytest.param((*TOKEN, "--config", "/missing.yml"), None, "invalid_config", id="no-config"),
+        pytest.param(TOKEN, "a: [", "invalid_config", id="broken-yaml"),
+        pytest.param(TOKEN, "[]", "invalid_config", id="no-mapping"),
+        pytest.param(TOKEN, {"sample": None}, "invalid_config", id="empty-bench"),
+        pytest.param(TOKEN, {"sample": {"display_name": "bench"}}, "invalid_config", id="no-questions"),
+        pytest.param(TOKEN, {"sample": {**SAMPLE, "docs_path": 7}}, "invalid_config", id="path-is-a-number"),
+        pytest.param(
+            TOKEN, {"sample": {**SAMPLE, "docs_path_per_store": {"side": []}}}, "invalid_config", id="side-is-a-list"
+        ),
+        pytest.param(TOKEN, {"sample": {**SAMPLE, "docs_path_per_store": "x"}}, "invalid_config", id="no-side-map"),
+        pytest.param(TOKEN, {"sample": {**SAMPLE, "concurrency": "x"}}, "invalid_config", id="no-number"),
+        pytest.param(
+            TOKEN,
+            {"sample": {**SAMPLE, "docs_path_per_store": {"side": None}}},
+            "invalid_questions",  # the empty side path is fine, so the run gets this far
+            id="side-is-null",
+        ),
+    ],
+)
+def test_failed_start_replaces_the_old_results(start, arguments, config, code):
+    assert [e["code"] for e in start(*arguments, config=config)["errors"]] == [code]
+
+
+@pytest.mark.parametrize("response", [httpx.Response(401), httpx.Response(200, text="x"), httpx.Response(200, json={})])
+def test_failed_login_replaces_the_old_results(start, monkeypatch, response):
+    async def send(_transport: Any, _request: httpx.Request) -> httpx.Response:
+        return response
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+
+    assert [e["code"] for e in start("--email", "you@example.com")["errors"]] == ["auth_failed"]

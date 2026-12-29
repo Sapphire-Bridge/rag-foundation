@@ -4,11 +4,8 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import os
-import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -28,27 +25,26 @@ def run_error(code: str, message: str, **details: Any) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
+class _LocalFile:
+    path: Path
+    sha256: str
+
+
+@dataclass(frozen=True)
 class PreparedStore:
     id: int
     name: str
     inventory: list[StoredDocument]
     docs_path: str
     content_verified: bool
-
-
-@dataclass(frozen=True)
-class _LocalFile:
-    path: Path
-    size: int
-    sha256: str
+    documents: list[tuple[Any, ...]] = field(default_factory=list)  # the checked state of the store
 
 
 def _local_files(docs_path: Path) -> dict[str, _LocalFile]:
     """
     Files to index by relative path, which is also their display name in the store.
 
-    Hidden files and everything in hidden folders are never documents (.DS_Store, .git,
-    our own .uploads.<store>.done).
+    Hidden files and everything in hidden folders are never documents (.DS_Store, .git).
     """
     if not docs_path.is_dir():
         raise InvalidRun([run_error("docs_path_missing", f"docs_path {docs_path} is not a directory")])
@@ -60,50 +56,14 @@ def _local_files(docs_path: Path) -> dict[str, _LocalFile]:
         name = unicodedata.normalize("NFC", relative.as_posix())
         if name in files:
             raise InvalidRun([run_error("duplicate_name", f"Two files are both named {name}", document=name)])
-        content = path.read_bytes()
-        files[name] = _LocalFile(path, len(content), hashlib.sha256(content).hexdigest())
+        files[name] = _LocalFile(path, hashlib.sha256(path.read_bytes()).hexdigest())
     if not files:
         raise InvalidRun([run_error("docs_path_empty", f"No documents found under {docs_path}")])
     return files
 
 
-class _Manifest:
-    """
-    Which file content the runner uploaded as which document, per store.
-
-    It lies in `<docs_path>/.uploads.<store>.done` and is only a hint: the key is the
-    unique provider name of the store, and every entry must match the live document list.
-    """
-
-    def __init__(self, docs_path: Path, store_name: str, fs_name: str) -> None:
-        safe_name = re.sub(r"[^\w.-]", "_", store_name)
-        self._path = docs_path / f".uploads.{safe_name}.done"
-        self._fs_name = fs_name
-        self._stores: dict[str, dict[str, Any]] = {}
-        try:
-            content = json.loads(self._path.read_text(encoding="utf-8"))
-            self._stores = {k: v for k, v in content["stores"].items() if isinstance(v, dict)}
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            pass  # missing, or the plain "ok" of older versions: proves nothing
-
-    def sha256_of(self, name: str, document: Mapping[str, Any]) -> Optional[str]:
-        entry = self._stores.get(self._fs_name, {}).get(name)
-        if not isinstance(entry, dict):
-            return None
-        if any(entry.get(key) != document.get(key) for key in ("id", "created_at", "size_bytes")):
-            return None
-        return entry.get("sha256")
-
-    def record(self, name: str, document: Mapping[str, Any], sha256: str) -> None:
-        entry = {key: document.get(key) for key in ("id", "created_at", "size_bytes")}
-        self._stores.setdefault(self._fs_name, {})[name] = {**entry, "sha256": sha256}
-        temporary = self._path.with_name(self._path.name + ".tmp")
-        temporary.write_text(json.dumps({"stores": self._stores}, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(temporary, self._path)
-
-
 def _check_documents(
-    files: Mapping[str, _LocalFile], documents: list[dict[str, Any]], manifest: _Manifest
+    files: Mapping[str, _LocalFile], documents: list[dict[str, Any]]
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Compare the files with the documents in the store. Returns missing names and errors."""
     missing, errors = [], []
@@ -115,12 +75,12 @@ def _check_documents(
         if len(found) > 1:
             errors.append(run_error("duplicate_document", f"{name} is in the store {len(found)} times", document=name))
             continue
-        uploaded_sha256 = manifest.sha256_of(name, found[0])
-        if uploaded_sha256 is None:
-            message = f"{name} is in the store, but nothing proves which content was uploaded"
+        stored_sha256 = found[0].get("content_sha256")
+        if not stored_sha256:
+            message = f"{name} is in the store, but the backend has no checksum of its content"
             errors.append(run_error("unverified_document", message, document=name))
-        elif uploaded_sha256 != file.sha256 or found[0].get("size_bytes") != file.size:
-            errors.append(run_error("changed_document", f"{name} has changed since its upload", document=name))
+        elif stored_sha256 != file.sha256:
+            errors.append(run_error("changed_document", f"{name} has other content in the store", document=name))
         elif found[0].get("status") != "DONE":
             message = f"{name} is not indexed (status {found[0].get('status')})"
             errors.append(run_error("document_not_ready", message, document=name))
@@ -137,17 +97,14 @@ def _indexed_documents(client: Any, store_id: int) -> list[dict[str, Any]]:
     return [d for d in client.list_documents(store_id) if d.get("status") != "ERROR"]
 
 
-def _upload(
-    client: Any, store_id: int, name: str, file: _LocalFile, manifest: _Manifest, max_upload_mb: int
-) -> Optional[dict[str, Any]]:
-    def remember(document_id: int) -> None:
-        # Before indexing ends, so that an interrupted run can be continued.
-        for document in client.list_documents(store_id):
-            if document.get("id") == document_id:
-                manifest.record(name, document, file.sha256)
+def _state(documents: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+    keys = ("id", "display_name", "content_sha256", "size_bytes", "status")
+    return sorted((tuple(d.get(key) for key in keys) for d in documents), key=lambda row: int(row[0]))
 
+
+def _upload(client: Any, store_id: int, name: str, file: _LocalFile, max_upload_mb: int) -> Optional[dict[str, Any]]:
     try:
-        done = client.upload_and_poll(store_id, file.path, max_upload_mb, display_name=name, on_accepted=remember)
+        done = client.upload_and_poll(store_id, file.path, max_upload_mb, display_name=name)
         reason = "indexing failed"
     except Exception as exc:
         done, reason = False, f"{type(exc).__name__}: {exc}"
@@ -157,7 +114,7 @@ def _upload(
 
 def prepare_store(
     client: Any,
-    store: Mapping[str, Any],
+    store_id: int,
     name: str,
     docs_path: Optional[Path],
     *,
@@ -168,12 +125,12 @@ def prepare_store(
     Make sure the store holds exactly the files under `docs_path`, all indexed.
 
     Missing files are uploaded. Everything else that does not fit raises InvalidRun;
-    nothing is deleted. Without `docs_path`, only the live document list is known and
-    the content counts as not verified.
+    nothing is deleted. The proof is the checksum the backend took of the bytes it
+    received, so it holds whatever happens to a file while it is sent. Without
+    `docs_path`, only the live document list is known and the content counts as not verified.
     """
-    store_id = int(store["id"])
+    documents = _indexed_documents(client, store_id)
     if docs_path is None:
-        documents = _indexed_documents(client, store_id)
         errors = [
             run_error("document_not_ready", f"{d.get('filename')} is not indexed (status {d.get('status')})")
             for d in documents
@@ -181,26 +138,33 @@ def prepare_store(
         ]
         if not documents:
             errors = [run_error("store_empty", f"Store {name} holds no indexed document")]
-        if errors:
-            raise InvalidRun([{**e, "store": name} for e in errors])
-        inventory = [
-            StoredDocument(int(d["id"]), tuple(n for n in (d.get("display_name"), d.get("filename")) if n))
-            for d in documents
-        ]
-        return PreparedStore(store_id, name, inventory, "", content_verified=False)
-
-    files = _local_files(docs_path)
-    manifest = _Manifest(docs_path, name, str(store["fs_name"]))
-    missing, errors = _check_documents(files, _indexed_documents(client, store_id), manifest)
-    if missing and not errors and upload:
-        failures = [_upload(client, store_id, n, files[n], manifest, max_upload_mb) for n in missing]
-        errors = [f for f in failures if f]
-        if not errors:
-            missing, errors = _check_documents(files, _indexed_documents(client, store_id), manifest)
-    if not any(e["code"] == "upload_failed" for e in errors):
-        errors += [run_error("missing_document", f"{n} is not in the store", document=n) for n in missing]
+    else:
+        files = _local_files(docs_path)
+        missing, errors = _check_documents(files, documents)
+        if missing and not errors and upload:
+            failures = [_upload(client, store_id, n, files[n], max_upload_mb) for n in missing]
+            errors = [f for f in failures if f]
+            if not errors:
+                documents = _indexed_documents(client, store_id)
+                missing, errors = _check_documents(files, documents)
+        if not any(e["code"] == "upload_failed" for e in errors):
+            errors += [run_error("missing_document", f"{n} is not in the store", document=n) for n in missing]
     if errors:
         raise InvalidRun([{**e, "store": name} for e in errors])
-    documents = _indexed_documents(client, store_id)
-    inventory = [StoredDocument(int(d["id"]), (str(d["display_name"]),)) for d in documents]
-    return PreparedStore(store_id, name, inventory, docs_path.as_posix(), content_verified=True)
+    # The list that has just been checked, not a new one.
+    inventory = [
+        StoredDocument(int(d["id"]), tuple(n for n in (d.get("display_name"), d.get("filename")) if n))
+        if docs_path is None
+        else StoredDocument(int(d["id"]), (str(d["display_name"]),))
+        for d in documents
+    ]
+    path = "" if docs_path is None else docs_path.as_posix()
+    return PreparedStore(store_id, name, inventory, path, docs_path is not None, _state(documents))
+
+
+def check_unchanged(client: Any, store: PreparedStore) -> list[dict[str, Any]]:
+    """Errors if the store no longer holds what was checked before the questions."""
+    if _state(_indexed_documents(client, store.id)) == store.documents:
+        return []
+    message = f"The documents in store {store.name} changed while the questions were running"
+    return [run_error("store_changed", message, store=store.name)]

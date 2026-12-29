@@ -124,6 +124,11 @@ def _complete(connection: socket.socket, stop: threading.Event) -> None:
     connection.sendall((FINISH + DONE).encode())
 
 
+def _logged_in(connection: socket.socket, stop: threading.Event) -> None:
+    body = b'{"access_token": "abc"}'
+    connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body))
+
+
 def _busy(connection: socket.socket, stop: threading.Event) -> None:
     connection.sendall(BUSY)
 
@@ -168,6 +173,39 @@ def test_timeout_includes_a_hanging_name_resolution(loopback_http, monkeypatch):
 
     assert elapsed < LIMIT_S, f"attempt took {elapsed:.1f} s with a timeout of {TIMEOUT_S} s"
     assert (result.status, result.attempts) == ("timeout", 1)
+
+
+def test_chat_attempt_and_login_get_exactly_the_configured_limit(serve, monkeypatch):
+    """The other tests need room for a busy machine and would not notice a slightly longer limit."""
+    limits: list[float | None] = []
+    real_timeout = runner.asyncio.timeout
+
+    def record(delay: float | None) -> Any:
+        limits.append(delay)
+        return real_timeout(delay)
+
+    client = serve(_complete, _logged_in)
+    monkeypatch.setattr(runner.asyncio, "timeout", record)
+
+    assert client.ask(1, "q").status == "ok"
+    logged_in = runner.ApiClient.from_credentials(client.base_url, "you@example.com", None, timeout=0.9)
+
+    assert limits == [TIMEOUT_S, 0.9]
+    assert logged_in.session.headers["Authorization"] == "Bearer abc"
+    assert logged_in.timeout == 0.9
+
+
+@pytest.mark.parametrize("password", [None, "test"])
+@pytest.mark.parametrize("script", [_silent, _slow_headers, _bytes_without_line_break])
+def test_timeout_limits_the_login(serve, script, password):
+    client = serve(script)
+
+    started = time.monotonic()
+    with pytest.raises(httpx.TimeoutException):
+        runner.ApiClient.from_credentials(client.base_url, "you@example.com", password, timeout=TIMEOUT_S)
+    elapsed = time.monotonic() - started
+
+    assert TIMEOUT_S * 0.9 <= elapsed < LIMIT_S, f"login took {elapsed:.1f} s with a timeout of {TIMEOUT_S} s"
 
 
 def test_only_loopback_is_reachable(loopback_http):

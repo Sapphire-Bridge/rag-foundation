@@ -20,20 +20,22 @@ The `sample` benchmark is self-contained: three fictional insurance documents un
 
 ## Which runs count
 
-Before the first question, the runner checks every store the questions use. It must hold exactly the files under `docs_path`, all with status `DONE`, and the runner must have uploaded their current content itself. Files are matched by their path relative to `docs_path`, which is also the display name in the store. Hidden files and folders are ignored.
+Before the first question, the runner checks every store the questions use. It must hold exactly the files under `docs_path`, all with status `DONE` and with the same content. The proof is `content_sha256`, the checksum the backend takes of the bytes it receives. Files are matched by their path relative to `docs_path`, which is also the display name in the store. Hidden files and folders are ignored.
 
 - Missing files are uploaded, for example after a database reset or with another user.
-- A changed file, an additional or duplicate document, a document that is not indexed, or a document of unknown content ends the run as invalid. The runner never deletes anything: remove the document in the app, or use a new `display_name`. This also applies to stores filled by runner versions before this check.
+- A changed file, an additional or duplicate document, a document that is not indexed, or a document of unknown content ends the run as invalid. The runner never deletes anything: remove the document in the app, or use a new `display_name`. Documents uploaded before the backend stored checksums (migration 0017) have none, so their content is unknown.
+- After the last question the stores are checked again. If a document was added, replaced or removed in the meantime, the run is invalid and its metrics are only under `diagnostics`.
+- Several questions may reach the same store by name and by ID. Their paths are put together before anything is uploaded; two different paths for one store are an error.
 - `--skip-upload` uploads nothing, but the same check applies.
-- Without `docs_path`, nothing proves what a store contains. The questions still run, but only for diagnosis: `status` is `unverified`, `valid` is `false`, and the metrics are under `diagnostics`. Do not use them for comparisons. One such store is enough to make the whole run unverified; `content_verified` in each row shows which questions are affected.
+- Without `docs_path`, or with an empty one, nothing proves what a store contains. The questions still run, but only for diagnosis: `status` is `unverified`, `valid` is `false`, and the metrics are under `diagnostics`. Do not use them for comparisons. One such store is enough to make the whole run unverified; `content_verified` in each row shows which questions are affected.
 
-`<docs_path>/.uploads.<store>.done` remembers which content was uploaded as which document. It is only a hint and is compared with the live store on every run. Without it, documents already in the store cannot be verified.
+The runner writes nothing into `docs_path`. Files named `.uploads.<store>.done` are from older versions and can be deleted.
 
 | Exit code | `status` in `summary.json` | Meaning |
 | --- | --- | --- |
 | 0 | `completed` | Every question got a complete answer |
 | 1 | `completed_with_errors` | Some rows have an error status |
-| 2 | `invalid` | No quality metrics; reasons are in `errors` |
+| 2 | `invalid` | No quality metrics; reasons are in `errors`. This includes a failed start: configuration, unknown benchmark, login |
 | 2 | `unverified` | A store has no `docs_path`; metrics only under `diagnostics` |
 
 Old results are removed at the start. While `summary.json` says `running`, or after an aborted run, `valid` is `false`.
@@ -51,15 +53,15 @@ Old results are removed at the start. While `summary.json` says `running`, or af
 | `avg_latency_ms`, `p95_latency_ms` | complete answers, last attempt only |
 | `avg_total_ms`, `p95_total_ms` | all questions, including failed attempts and waits |
 
-**Citations.** A citation counts only if it names exactly one document of the queried store. `doc_id`, `uri`, `filename` and `title` must agree; `sourceId` is only a position. With `alpha/policy.md` and `beta/policy.md` in the store, the title "policy" is no hit. Each citation in `results.jsonl` has a `resolution`: `resolved`, `ambiguous`, `contradictory`, `unknown_document`, `foreign_store` or `no_reference`. `citation_hit` needs one of the gold documents, `document_recall` is the share of them.
+**Citations.** A citation counts only if it names exactly one document of the queried store. `doc_id`, `uri`, `filename` and `title` must agree; `sourceId` is only a position. A title counts as a file name if it has a document extension; free text such as "Section A.B" is ignored next to another reference. With `alpha/policy.md` and `beta/policy.md` in the store, the title "policy" is no hit. Each citation in `results.jsonl` has a `resolution`: `resolved`, `ambiguous`, `contradictory`, `unknown_document`, `foreign_store`, `web_source` or `no_reference`. The backend sends `storeId` only if the provider names the store. Each question queries one store, so a citation without it still counts if it names a document there, but `store_confirmed` is `false` and `citation_store_unconfirmed_count` counts it. `citation_hit` needs one of the gold documents, `document_recall` is the share of them.
 
-**Refusals** are recognized by English phrases. Every clause must say that the answer is missing. A refusal next to another statement, a number or a hedge ("cannot answer definitively") is `unclear`: it scores 0 and is counted in `refusal_unclear_count`, so check those rows by hand. A statement joined by a comma alone, without a number, is not detected.
+**Refusals** are recognized by English phrases. Every clause must say that the answer is missing, or be an apology, an introduction or a next step ("Please contact HR"). A refusal next to anything else, such as another statement, a number, a reason ("because", "why") or a hedge ("cannot answer definitively"), is `unclear`: it scores 0 and is counted in `refusal_unclear_count`, so check those rows by hand. The rules prefer `unclear` to a wrong refusal, so longer lists ("the price, the start date and the owner") can end there too.
 
-**Complete answers.** A row is `ok` only if the stream ends with `finish` and then `[DONE]`. Other statuses include `incomplete_stream`, `sse_error_<code>`, `sse_parse_error`, `timeout` and `http_error_<code>`. The text received so far is kept in `pred_answer`.
+**Complete answers.** A row is `ok` only if the stream ends with `finish` and then `[DONE]`, each closed by a blank line. A damaged event is `sse_parse_error`. Other statuses include `incomplete_stream`, `sse_error_<code>`, `sse_parse_error`, `timeout` and `http_error_<code>`. Text and citations received so far are kept. Once the outcome is known, a connection that closes slowly does not change it.
 
 ## Retries and rate limits
 
-HTTP 429, 500, 502 and 503 are tried up to three times. The runner follows `Retry-After` but waits at most `--retry-budget` seconds per request. Errors after a stream has begun are never retried, because the backend may already have produced an answer.
+HTTP 429, 500, 502 and 503 are tried up to three times. The runner follows `Retry-After` but waits at most `--retry-budget` seconds per request. This also applies to asking for the status of an upload; waiting for the index itself is no retry and ends after 300 seconds. Errors after a stream has begun are never retried, because the backend may already have produced an answer.
 
 The backend allows 10 chat requests per user and minute by default. The runner waits for the next window, so larger question sets are slow; raise `CHAT_RATE_LIMIT_PER_MINUTE` on the backend to speed them up. Access tokens expire after 15 minutes by default, and later rows then end as `http_error_401`.
 
@@ -71,7 +73,7 @@ The backend allows 10 chat requests per user and minute by default. The runner w
 - `--email` / `--password` for login, or `--token` to skip login
 - `--out-dir` override output directory
 - `--limit` cap number of questions
-- `--timeout` seconds for a whole chat attempt, from connecting to the last byte (default 60). Waits between attempts are limited by `--retry-budget` instead. For uploads and other requests it limits each network step
+- `--timeout` seconds for a whole chat attempt or the login, from connecting to the last byte (default 60). Waits between attempts are limited by `--retry-budget` instead. For uploads and other requests it limits each network step
 - `--retry-budget` seconds a request may wait for retries (default 150)
 - `--skip-upload` upload nothing; the store is still checked
 - `--max-upload-mb` max file size to upload (default 25)

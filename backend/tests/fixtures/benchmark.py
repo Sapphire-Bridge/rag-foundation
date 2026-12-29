@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import email
 import email.policy
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -12,10 +13,10 @@ import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Callable, Collection
 
 import httpx
+from google.genai import types as sdk_types
 
 from app.routes import chat as chat_routes
 from app.services.gemini_rag import GeminiRag
@@ -43,24 +44,30 @@ def delta(text: Any) -> str:
     return f"data: {json.dumps({'type': 'text-delta', 'id': 't', 'delta': text})}\n\n"
 
 
-def source_frames(*sources: dict[str, Any], stores: dict[str, int]) -> str:
-    """Send provider sources through the backend's own extraction and SSE formatting."""
-    chunks = [
-        SimpleNamespace(
-            retrieved_context=SimpleNamespace(
-                title=s.get("title"), uri=s.get("uri"), text="excerpt", file_search_store=s.get("store")
-            )
-        )
-        for s in sources
-    ]
-    response = SimpleNamespace(
-        candidates=[SimpleNamespace(grounding_metadata=SimpleNamespace(grounding_chunks=chunks))]
+def source_frames(*sources: dict[str, Any], stores: dict[str, int], names: Collection[str] = ()) -> str:
+    """
+    Send provider sources through the installed SDK types and the backend's own SSE formatting.
+
+    `names` are the documents in the queried stores.
+    """
+    chunks: list[dict[str, Any]] = []
+    for s in sources:
+        context = {"title": s.get("title"), "uri": s.get("uri")}
+        if s.get("web"):
+            chunks.append({"web": context})
+            continue
+        document = f"{s['store']}/documents/1" if s.get("store") else None
+        chunks.append({"retrievedContext": {**context, "text": "excerpt", "documentName": document}})
+    response = sdk_types.GenerateContentResponse.model_validate(
+        {"candidates": [{"groundingMetadata": {"groundingChunks": chunks}}]}
     )
-    return "".join(chat_routes._citation_frames(GeminiRag, response, stores))
+    return "".join(chat_routes._citation_frames(GeminiRag, response, stores, set(names).intersection))
 
 
-def answer(text: str, *sources: dict[str, Any], stores: dict[str, int] | None = None) -> str:
-    return delta(text) + source_frames(*sources, stores=stores or {}) + FINISH + DONE
+def answer(
+    text: str, *sources: dict[str, Any], stores: dict[str, int] | None = None, names: Collection[str] = ()
+) -> str:
+    return delta(text) + source_frames(*sources, stores=stores or {}, names=names) + FINISH + DONE
 
 
 def parse_upload(request: httpx.Request) -> tuple[dict[str, str], str, bytes]:
@@ -91,12 +98,17 @@ class FakeBackend:
     chats: list[dict[str, Any]] = field(default_factory=list)
     index_status: Callable[[str], str] = lambda _name: "DONE"
     on_upload: Callable[[str], None] = lambda _name: None
+    after_list: Callable[[int], None] = lambda _number: None  # called after the n-th document list is taken
+    lists: int = 0
     lock: Any = field(default_factory=threading.Lock)
 
     def store_map(self) -> dict[str, int]:
         return {s["fs_name"]: s["id"] for s in self.stores}
 
-    def add_document(self, store_id: int, name: str, status: str = "DONE", size: int = 1) -> dict[str, Any]:
+    def add_document(
+        self, store_id: int, name: str, status: str = "DONE", content: bytes | None = None
+    ) -> dict[str, Any]:
+        """Without `content` it is a document from before the backend stored checksums."""
         number = len(self.documents) + 1
         document = {
             "id": number,
@@ -104,7 +116,8 @@ class FakeBackend:
             "filename": name.rsplit("/", 1)[-1],
             "display_name": name,
             "status": status,
-            "size_bytes": size,
+            "size_bytes": len(content or b"1"),
+            "content_sha256": None if content is None else hashlib.sha256(content).hexdigest(),
             "created_at": f"2026-01-01T00:00:{number:02}+{self.key}",
         }
         self.documents.append(document)
@@ -126,14 +139,17 @@ class FakeBackend:
             self.on_upload(name)
             with self.lock:
                 self.uploads.append(name)
-                document = self.add_document(int(fields["storeId"]), name, self.index_status(name), len(content))
+                document = self.add_document(int(fields["storeId"]), name, self.index_status(name), content)
             return httpx.Response(200, json={"op_id": f"doc-{document['id']}", "document_id": document["id"]})
         if path.startswith("/upload/op-status/"):
             number = int(path.rsplit("-", 1)[1])
             return httpx.Response(200, json={"status": self.documents[number - 1]["status"]})
         if path.startswith("/documents/store/"):
             store_id = int(path.rsplit("/", 1)[1])
-            return httpx.Response(200, json=[d for d in self.documents if d["store_id"] == store_id])
+            response = httpx.Response(200, json=[d for d in self.documents if d["store_id"] == store_id])
+            self.lists += 1
+            self.after_list(self.lists)
+            return response
         assert path == "/chat", path
         body = json.loads(request.read())
         with self.lock:

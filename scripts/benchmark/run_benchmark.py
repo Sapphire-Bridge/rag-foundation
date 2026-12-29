@@ -16,6 +16,7 @@ import concurrent.futures
 import csv
 import datetime
 import json
+import math
 import sys
 import time
 import uuid
@@ -23,7 +24,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, AsyncIterable, Callable, Coroutine, Optional, TypeVar
+from typing import Any, AsyncIterable, AsyncIterator, Coroutine, Optional, TypeVar
 
 import httpx
 
@@ -37,7 +38,7 @@ from .metrics import (
     resolve_gold_document,
     score_citations,
 )
-from .stores import InvalidRun, PreparedStore, prepare_store, run_error
+from .stores import InvalidRun, PreparedStore, check_unchanged, prepare_store, run_error
 
 DEFAULT_BASE_URL = "http://localhost:8000/api"
 DEFAULT_TIMEOUT_S = 60.0
@@ -45,10 +46,11 @@ DEFAULT_RETRY_BUDGET_S = 150.0  # two waits of a full rate-limit window
 MAX_ATTEMPTS = 3
 RETRY_STATUS_CODES = frozenset({429, 500, 502, 503})
 POLL_INTERVAL_S = 2.0
+CLOSE_TIMEOUT_S = 1.0  # for closing a connection whose answer is already known
 # Options of older configs that the chat API does not know.
 IGNORED_OPTIONS = ("top_k", "language")
 _T = TypeVar("_T")
-CITATION_FIELDS = ("title", "snippet", "sourceId", "doc_id", "documentId", "uri", "filename", "storeId")
+CITATION_FIELDS = ("title", "snippet", "sourceId", "doc_id", "documentId", "uri", "filename", "storeId", "sourceType")
 CSV_FIELDS = (
     "run_id bench id content_verified question domain difficulty context_doc expected_behavior pred_answer "
     "gold_answer unanswerable em f1 refusal_ok refusal_class citation_hit document_recall latency_ms "
@@ -61,15 +63,24 @@ def _load_config(path: Path) -> dict[str, Any]:
         import yaml  # type: ignore
     except ImportError as exc:  # pragma: no cover - optional dep
         raise SystemExit("pyyaml is required to read benchmarks.yml (pip install pyyaml)") from exc
-    with path.open() as f:
-        data = yaml.safe_load(f)
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise InvalidRun([run_error("invalid_config", f"Cannot read {path}: {exc}")]) from exc
     if not isinstance(data, dict):
-        raise SystemExit(f"Invalid config in {path}")
+        raise InvalidRun([run_error("invalid_config", f"{path} holds no benchmarks")])
     return data
 
 
 def _read_jsonl(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def _docs_path(value: Any, key: str) -> Optional[Path]:
+    """A configured folder, or None if it is not set. An empty text is not the current folder."""
+    if value is not None and not isinstance(value, str):
+        raise InvalidRun([run_error("invalid_config", f"{key} must be a path, not {value!r}")])
+    return Path(value) if value and value.strip() else None
 
 
 @dataclass
@@ -80,7 +91,7 @@ class BenchmarkDef:
     skip_upload: bool
     questions_path: Path
     docs_path: Optional[Path]
-    docs_path_per_store: dict[str, Path]
+    docs_path_per_store: dict[str, Optional[Path]]
     concurrency: int
     max_questions: Optional[int]
     model: Optional[str] = None
@@ -89,6 +100,11 @@ class BenchmarkDef:
 
     @classmethod
     def from_dict(cls, name: str, data: dict[str, Any]) -> "BenchmarkDef":
+        if not isinstance(data, dict) or not isinstance(data.get("questions"), str) or not data["questions"].strip():
+            raise InvalidRun([run_error("invalid_config", f"Benchmark {name} needs a questions file")])
+        side_paths = data.get("docs_path_per_store") or {}
+        if not isinstance(side_paths, dict):
+            raise InvalidRun([run_error("invalid_config", "docs_path_per_store must map store names to paths")])
         display = data.get("display_name") or data.get("store") or name
         return cls(
             name=name,
@@ -96,8 +112,8 @@ class BenchmarkDef:
             store_id=data.get("store_id"),
             skip_upload=bool(data.get("skip_upload", False)),
             questions_path=Path(data["questions"]),
-            docs_path=Path(data["docs_path"]) if data.get("docs_path") else None,
-            docs_path_per_store={k: Path(v) for k, v in (data.get("docs_path_per_store") or {}).items()},
+            docs_path=_docs_path(data.get("docs_path"), "docs_path"),
+            docs_path_per_store={k: _docs_path(v, f"docs_path_per_store.{k}") for k, v in side_paths.items()},
             concurrency=int(data.get("concurrency", 3)),
             max_questions=data.get("max_questions"),
             model=data.get("model"),
@@ -128,13 +144,21 @@ class _Retry:
         self.waited_s = 0.0
         self._budget_s = budget_s
 
-    def wait(self, resp: httpx.Response) -> bool:
-        """Wait before the next attempt, or return False if this response is final."""
+    def wait(self, resp: httpx.Response, fixed_delay_s: Optional[float] = None, deadline: float = math.inf) -> bool:
+        """
+        Wait before the next attempt, or return False if this response is final.
+
+        Without Retry-After the waits grow, unless `fixed_delay_s` is given, which is
+        then also the shortest wait. No wait goes beyond `deadline` (monotonic time).
+        """
         if resp.status_code not in RETRY_STATUS_CODES or self.attempts >= MAX_ATTEMPTS:
             return False
         retry_after = _retry_after_s(resp)
-        delay = 2.0**self.attempts if retry_after is None else retry_after
-        if self.waited_s + delay > self._budget_s:
+        if fixed_delay_s is not None:
+            delay = max(fixed_delay_s, retry_after or 0.0)
+        else:
+            delay = 2.0**self.attempts if retry_after is None else retry_after
+        if self.waited_s + delay > self._budget_s or time.monotonic() + delay > deadline:
             return False
         time.sleep(delay)
         self.waited_s += delay
@@ -156,6 +180,32 @@ class ChatAnswer:
     attempts: int = 1
 
 
+async def _sse_events(lines: AsyncIterable[str]) -> AsyncIterator[str]:
+    """
+    The data of each event. Its `data` lines belong together and a blank line ends it.
+
+    An event without that blank line is cut off and therefore not reported.
+    """
+    data: list[str] = []
+    async for line in lines:
+        if not line:
+            if data:
+                yield "\n".join(data)
+            data = []
+        elif line == "data" or line.startswith("data:"):
+            data.append(line[len("data:") :].removeprefix(" "))
+
+
+def _is_valid_event(payload: Any) -> bool:
+    if not isinstance(payload, dict) or not isinstance(payload.get("type"), str):
+        return False
+    if payload["type"] == "text-delta":
+        return isinstance(payload.get("delta"), str)
+    if payload["type"] == "source-document":
+        return not any(isinstance(payload.get(key), (dict, list)) for key in CITATION_FIELDS)
+    return True
+
+
 async def _read_chat_stream(lines: AsyncIterable[str], answer: ChatAnswer) -> None:
     """
     Read one SSE answer into `answer`. It is complete only with `finish` followed by `[DONE]`.
@@ -165,11 +215,8 @@ async def _read_chat_stream(lines: AsyncIterable[str], answer: ChatAnswer) -> No
     """
     finished = False
     answer.status = "incomplete_stream"
-    async for raw in lines:
-        if not raw.startswith("data:"):
-            continue
-        data = raw[len("data:") :].strip()
-        if data == "[DONE]":
+    async for data in _sse_events(lines):
+        if data.strip() == "[DONE]":
             if finished:
                 answer.status = "ok"
             return
@@ -177,10 +224,10 @@ async def _read_chat_stream(lines: AsyncIterable[str], answer: ChatAnswer) -> No
             payload = json.loads(data)
         except ValueError:
             payload = None
-        if not isinstance(payload, dict):
+        if not _is_valid_event(payload):
             answer.status = "sse_parse_error"
             return
-        ptype = payload.get("type")
+        ptype = payload["type"]
         if ptype == "error":
             answer.status = f"sse_error_{payload.get('code') or payload.get('errorText') or 'unknown'}"
             return
@@ -188,9 +235,6 @@ async def _read_chat_stream(lines: AsyncIterable[str], answer: ChatAnswer) -> No
             answer.status = "sse_order_error"
             return
         if ptype == "text-delta":
-            if not isinstance(payload.get("delta"), str):
-                answer.status = "sse_parse_error"
-                return
             answer.text += payload["delta"]
         elif ptype == "source-document":
             answer.citations.append({key: payload[key] for key in CITATION_FIELDS if key in payload})
@@ -235,27 +279,36 @@ class ApiClient:
         )
 
     @classmethod
-    def from_credentials(cls, base_url: str, email: str, password: Optional[str], **options: Any) -> "ApiClient":
-        headers = {"X-Requested-With": "XMLHttpRequest"}
-        if password:
-            resp = httpx.post(
-                f"{base_url.rstrip('/')}/auth/login",
-                json={"email": email, "password": password},
-                headers=headers,
-                timeout=30,
-            )
-        else:
-            resp = httpx.post(
-                f"{base_url.rstrip('/')}/auth/token",
-                json={"email": email},
-                headers=headers,
-                timeout=30,
-            )
+    def from_credentials(
+        cls,
+        base_url: str,
+        email: str,
+        password: Optional[str],
+        timeout: float = DEFAULT_TIMEOUT_S,
+        **options: Any,
+    ) -> "ApiClient":
+        """Log in, in at most `timeout` seconds from connecting to the last byte."""
+        path, body = ("login", {"email": email, "password": password}) if password else ("token", {"email": email})
+
+        async def log_in() -> httpx.Response:
+            async with (
+                asyncio.timeout(timeout),
+                httpx.AsyncClient(headers={"X-Requested-With": "XMLHttpRequest"}, timeout=timeout) as session,
+            ):
+                return await session.post(f"{base_url.rstrip('/')}/auth/{path}", json=body)
+
+        try:
+            resp = _run_without_lingering(log_in())
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout(f"Login took longer than {timeout} s") from exc
         resp.raise_for_status()
-        token = resp.json().get("access_token")
-        if not token:
-            raise SystemExit("Failed to fetch access token")
-        return cls(base_url, token, **options)
+        try:
+            token = resp.json()["access_token"]
+        except (ValueError, KeyError, TypeError):
+            token = None
+        if not token or not isinstance(token, str):
+            raise InvalidRun([run_error("auth_failed", "The login response holds no access token")])
+        return cls(base_url, token, timeout=timeout, **options)
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         retry = _Retry(self.retry_budget_s)
@@ -269,7 +322,7 @@ class ApiClient:
         return self._request("GET", f"/documents/store/{store_id}")
 
     def find_store(self, display_name: str, store_id: Optional[int] = None, create: bool = True) -> dict[str, Any]:
-        """Return the store row with its ID and `fs_name`, which stays unique across databases."""
+        """Return the store row, which is created if there is none and `create` allows it."""
         for row in self._request("GET", "/stores"):
             if row["id"] == store_id if store_id else row.get("display_name") == display_name:
                 return row
@@ -286,8 +339,13 @@ class ApiClient:
         poll_timeout_s: float = 300,
         *,
         display_name: Optional[str] = None,
-        on_accepted: Optional[Callable[[int], None]] = None,
     ) -> bool:
+        """
+        Upload a file and wait until it is indexed, at most `poll_timeout_s` seconds.
+
+        Asking again after an HTTP error is a retry, with the same limits as everywhere.
+        Asking again while the backend is still indexing is not.
+        """
         # Best-effort MIME guess; backend allow-list must permit it.
         mime = "application/pdf" if file_path.suffix.lower() == ".pdf" else "text/plain"
         size_mb = file_path.stat().st_size / (1024 * 1024)
@@ -297,22 +355,19 @@ class ApiClient:
         files = {"file": (file_path.name, file_path.read_bytes(), mime)}
         data = {"storeId": str(store_id), "displayName": display_name or file_path.name}
         accepted = self._request("POST", "/upload", data=data, files=files)
-        if on_accepted:
-            on_accepted(accepted["document_id"])
         deadline = time.monotonic() + poll_timeout_s
+        retry = _Retry(self.retry_budget_s)
         while True:
             resp = self.session.get(f"{self.base_url}/upload/op-status/{accepted['op_id']}")
-            delay = POLL_INTERVAL_S
-            if resp.status_code in RETRY_STATUS_CODES:
-                delay = max(delay, _retry_after_s(resp) or 0.0)
-            else:
+            if not retry.wait(resp, POLL_INTERVAL_S, deadline):
                 resp.raise_for_status()
                 status = resp.json().get("status")
                 if status in {"DONE", "ERROR"}:
                     return status == "DONE"
-            if time.monotonic() + delay > deadline:
-                raise TimeoutError(f"Upload polling exceeded {poll_timeout_s}s for {file_path}")
-            time.sleep(delay)
+                retry = _Retry(self.retry_budget_s)
+                if time.monotonic() + POLL_INTERVAL_S > deadline:
+                    raise TimeoutError(f"Upload polling exceeded {poll_timeout_s}s for {file_path}")
+                time.sleep(POLL_INTERVAL_S)
 
     async def _ask_once(self, body: dict[str, Any], timeout: float) -> tuple[ChatAnswer, Optional[httpx.Response]]:
         """
@@ -320,12 +375,16 @@ class ApiClient:
 
         The limit has to interrupt the attempt from outside: an httpx timeout starts anew
         with every received block, so a slow or dripping server could exceed it at will.
+        Once the outcome is known, closing the connection has its own short limit and
+        cannot change it.
         """
         answer = ChatAnswer("", [], "connection_error")
         resp: Optional[httpx.Response] = None
+        started = time.perf_counter()
+        decided = False
         try:
             async with (
-                asyncio.timeout(timeout),
+                asyncio.timeout(timeout) as limit,
                 httpx.AsyncClient(
                     headers=self.session.headers, timeout=timeout, transport=self.chat_transport
                 ) as session,
@@ -337,10 +396,15 @@ class ApiClient:
                     await _read_chat_stream(resp.aiter_lines(), answer)
                 else:
                     answer.status = f"http_error_{resp.status_code}"
-        except (TimeoutError, httpx.TimeoutException):
-            answer.status = "timeout"
-        except httpx.RequestError:
-            answer.status = "connection_error"
+                decided = True
+                answer.latency_ms = round((time.perf_counter() - started) * 1000, 1)
+                if not limit.expired():
+                    limit.reschedule(asyncio.get_running_loop().time() + CLOSE_TIMEOUT_S)
+        except (TimeoutError, httpx.RequestError) as exc:
+            if not decided:
+                timed_out = isinstance(exc, (TimeoutError, httpx.TimeoutException))
+                answer.status = "timeout" if timed_out else "connection_error"
+                answer.latency_ms = round((time.perf_counter() - started) * 1000, 1)
         answer.text = answer.text.strip()
         return answer, resp
 
@@ -360,9 +424,7 @@ class ApiClient:
         retry = _Retry(self.retry_budget_s)
         started = time.perf_counter()
         while True:
-            attempt_started = time.perf_counter()
             answer, resp = _run_without_lingering(self._ask_once(body, timeout))
-            answer.latency_ms = round((time.perf_counter() - attempt_started) * 1000, 1)
             answer.attempts = retry.attempts
             if resp is None or not answer.status.startswith("http_error_") or not retry.wait(resp):
                 break
@@ -374,17 +436,18 @@ class ApiClient:
 class RunOutput:
     """Result files of one run. Until the run is complete, summary.json says that it is not valid."""
 
-    def __init__(self, out_dir: Path, bench: BenchmarkDef) -> None:
+    def __init__(self, out_dir: Path, bench_name: str) -> None:
         self.out_dir = out_dir
         self.head = {
             "run_id": uuid.uuid4().hex,
-            "bench": bench.name,
+            "bench": bench_name,
             "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         }
         out_dir.mkdir(parents=True, exist_ok=True)
+        # First the summary: old results must at no point look like those of a valid run.
+        self.write_summary({"status": "running", "valid": False})
         for name in ("results.jsonl", "results.csv"):
             (out_dir / name).unlink(missing_ok=True)
-        self.write_summary({"status": "running", "valid": False})
 
     def write_summary(self, content: dict[str, Any]) -> dict[str, Any]:
         summary = {**self.head, **content}
@@ -442,30 +505,50 @@ def _prepare_stores(
     """
     Prepare every store the questions use, once and before any question runs.
 
-    The key is the `store` value of the question, None for the default store.
+    The key is the `store` value of the question, None for the default store. Several keys
+    can mean the same store. What they require is put together first, so that the result
+    does not depend on the order of the questions.
     """
-    prepared: dict[Any, PreparedStore] = {}
-    by_id: dict[int, PreparedStore] = {}
+    keys = list(dict.fromkeys(q.get("store") or None for q in questions))
+    store_ids: dict[Any, int] = {}
+    names: dict[int, str] = {}
+    docs_paths: dict[int, dict[Path, Path]] = {}  # per store: absolute path -> path as configured
     errors: list[dict[str, Any]] = []
-    for key in dict.fromkeys(q.get("store") or None for q in questions):
+    for key in keys:
         try:
             if key is None or key == bench.display_name:
-                name, docs_path = bench.display_name, bench.docs_path
-                store = client.find_store(name, bench.store_id, create=upload)
+                docs_path = bench.docs_path
+                store = client.find_store(bench.display_name, bench.store_id, create=upload)
             else:
-                name, docs_path = str(key), bench.docs_path_per_store.get(str(key))
-                store = client.find_store(name, key if isinstance(key, int) else None, create=upload)
-            store_id = int(store["id"])
-            if store_id not in by_id:
-                by_id[store_id] = prepare_store(
-                    client, store, name, docs_path, upload=upload, max_upload_mb=max_upload_mb
-                )
-            prepared[key] = by_id[store_id]
+                docs_path = bench.docs_path_per_store.get(str(key))
+                store = client.find_store(str(key), key if isinstance(key, int) else None, create=upload)
+        except InvalidRun as exc:
+            errors += exc.errors
+            continue
+        store_id = store_ids[key] = int(store["id"])
+        names[store_id] = str(store.get("display_name") or key or bench.display_name)
+        paths = docs_paths.setdefault(store_id, {})
+        if docs_path is not None:
+            paths.setdefault(docs_path.resolve(), docs_path)
+    for store_id, paths in docs_paths.items():
+        if len(paths) > 1:
+            listed = ", ".join(sorted(str(path) for path in paths.values()))
+            message = f"Store {names[store_id]} is used with different docs_path values: {listed}"
+            errors.append(run_error("conflicting_docs_path", message, store=names[store_id]))
+    if errors:
+        raise InvalidRun(errors)
+    prepared: dict[int, PreparedStore] = {}
+    for store_id, paths in docs_paths.items():
+        docs_path = next(iter(paths.values()), None)
+        try:
+            prepared[store_id] = prepare_store(
+                client, store_id, names[store_id], docs_path, upload=upload, max_upload_mb=max_upload_mb
+            )
         except InvalidRun as exc:
             errors += exc.errors
     if errors:
         raise InvalidRun(errors)
-    return prepared
+    return {key: prepared[store_id] for key, store_id in store_ids.items()}
 
 
 def _resolve_gold(question: dict[str, Any], store: PreparedStore) -> set[int]:
@@ -503,7 +586,12 @@ def _score(question: dict[str, Any], gold_ids: set[int], store: PreparedStore, a
         "citation_hit": citations.hit if ok or citations.hit is None else 0,
         "document_recall": citations.recall if ok or citations.recall is None else 0.0,
         "citations": [
-            {**citation, "document_id": document, "resolution": reason}
+            {
+                **citation,
+                "document_id": document,
+                "resolution": reason,
+                "store_confirmed": citation.get("storeId") == store.id,
+            }
             for citation, document, reason in zip(answer.citations, citations.documents, citations.reasons)
         ],
     }
@@ -537,6 +625,10 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "citation_hit_rate": mean([r["citation_hit"] for r in with_gold]) if with_gold else None,
         "document_recall": mean([r["document_recall"] for r in with_gold]) if with_gold else None,
         "citation_resolution_counts": dict(Counter(c["resolution"] for r in rows for c in r["citations"])),
+        # Citations that name a document, although the provider did not say from which store it is.
+        "citation_store_unconfirmed_count": sum(
+            c["resolution"] == "resolved" and not c["store_confirmed"] for r in rows for c in r["citations"]
+        ),
         # Complete answers only, last attempt only.
         "avg_latency_ms": mean([r["latency_ms"] for r in ok]) if ok else None,
         "p95_latency_ms": p95([r["latency_ms"] for r in ok]) if ok else None,
@@ -566,7 +658,7 @@ def run_benchmark(
     `model` overrides the model of every question. If the data basis is not proven, the
     run ends as invalid before the first question, without quality metrics.
     """
-    output = RunOutput(out_dir, bench)
+    output = RunOutput(out_dir, bench.name)
     if bench.ignored_options:
         print(f"[warn] ignored, because the chat API has no such option: {', '.join(bench.ignored_options)}")
     limits = [n for n in (limit, bench.max_questions) if n is not None]
@@ -610,27 +702,40 @@ def run_benchmark(
                 print(f"[progress] {completed}/{len(futures)} completed")
         rows = [future.result() for future in futures]
 
-    output.write_rows(rows)
     metrics = _summarize(rows)
-    unverified = {store.name for store in stores.values() if not store.content_verified}
-    if unverified:
+    checked = {store.id: store for store in stores.values()}
+    unverified = sorted(store.name for store in checked.values() if not store.content_verified)
+    errors = [
+        run_error("unverified_store", f"Store {name} has no docs_path, so its content is not proven", store=name)
+        for name in unverified
+    ]
+    status = "unverified"
+    changes = []
+    for store in checked.values():
+        try:
+            changed = check_unchanged(client, store)
+        except (httpx.HTTPError, ValueError) as exc:
+            message = f"Cannot check store {store.name} after the questions: {type(exc).__name__}: {exc}"
+            changed = [run_error("backend_error", message, store=store.name)]
+        if changed:
+            changes += changed
+            for row in rows:
+                row["content_verified"] = row["content_verified"] and row["store_id"] != store.id
+    if changes:
+        status, errors = "invalid", changes + errors
+    output.write_rows(rows)
+    if errors:
         # Nested, so that nobody compares these numbers with those of a verified run by mistake.
-        errors = [
-            run_error("unverified_store", f"Store {name} has no docs_path, so its content is not proven", store=name)
-            for name in sorted(unverified)
-        ]
-        result = {"status": "unverified", "valid": False, "errors": errors, "diagnostics": metrics}
+        result = {"status": status, "valid": False, "errors": errors, "diagnostics": metrics}
         for error in errors:
-            print(f"[unverified] {error['message']}; metrics are for diagnosis only", file=sys.stderr)
+            print(f"[{status}] {error['message']}; metrics are for diagnosis only", file=sys.stderr)
     else:
         status = "completed_with_errors" if metrics["error_count"] else "completed"
         result = {"status": status, "valid": True, **metrics}
-    summary = output.write_summary(
-        {"content_verified": not unverified, "ignored_options": bench.ignored_options, **result}
-    )
+    summary = output.write_summary({"content_verified": not errors, "ignored_options": bench.ignored_options, **result})
     print(f"[done] wrote results.jsonl, results.csv and summary.json to {out_dir}")
     print(
-        f"[{'diagnostics' if unverified else 'metrics'}] answerable={metrics['answerable_count']} "
+        f"[{'diagnostics' if errors else 'metrics'}] answerable={metrics['answerable_count']} "
         f"EM={metrics['em']} F1={metrics['f1']} "
         f"citation_hits={metrics['citation_hit_count']}/{metrics['gold_docs_count']} "
         f"refusals={metrics['refusal_ok_count']}/{metrics['unanswerable_count']} "
@@ -653,7 +758,7 @@ def parse_args() -> argparse.Namespace:
         "--timeout",
         type=float,
         default=DEFAULT_TIMEOUT_S,
-        help="Seconds for a whole chat attempt, from connecting to the last byte (default 60)",
+        help="Seconds for a whole chat attempt or the login, from connecting to the last byte (default 60)",
     )
     p.add_argument(
         "--retry-budget",
@@ -667,24 +772,35 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _start(args: argparse.Namespace) -> tuple[BenchmarkDef, ApiClient]:
+    """Read the configuration and log in. Every reason not to start raises InvalidRun."""
+    config = _load_config(Path(args.config))
+    if args.bench not in config:
+        raise InvalidRun([run_error("invalid_config", f"Benchmark {args.bench} not found in {args.config}")])
+    try:
+        bench = BenchmarkDef.from_dict(args.bench, config[args.bench])
+    except (TypeError, ValueError) as exc:
+        raise InvalidRun([run_error("invalid_config", f"Benchmark {args.bench}: {exc}")]) from exc
+    if not args.token and not args.email:
+        message = "Provide --token or --email (with optional --password)"
+        raise InvalidRun([run_error("auth_missing", message)])
+    options = {"timeout": args.timeout, "retry_budget_s": args.retry_budget}
+    if args.token:
+        return bench, ApiClient(args.base_url, args.token, **options)
+    try:
+        return bench, ApiClient.from_credentials(args.base_url, args.email, args.password, **options)
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        raise InvalidRun([run_error("auth_failed", f"{type(exc).__name__}: {exc}")]) from exc
+
+
 def main() -> int:
     args = parse_args()
-    cfg = _load_config(Path(args.config))
-    if args.bench not in cfg:
-        raise SystemExit(f"Benchmark {args.bench} not found in {args.config}")
-    if not args.token and not args.email:
-        raise SystemExit("Provide --token or --email (with optional --password)")
-    bench = BenchmarkDef.from_dict(args.bench, cfg[args.bench])
-    out_dir = Path(args.out_dir) if args.out_dir else Path("artifacts/benchmarks") / bench.name
-    output = RunOutput(out_dir, bench)  # before login, so that old results never outlive a failed start
-    options = {"timeout": args.timeout, "retry_budget_s": args.retry_budget}
+    out_dir = Path(args.out_dir) if args.out_dir else Path("artifacts/benchmarks") / args.bench
+    output = RunOutput(out_dir, args.bench)  # first, so that old results never outlive a failed start
     try:
-        if args.token:
-            client = ApiClient(args.base_url, args.token, **options)
-        else:
-            client = ApiClient.from_credentials(args.base_url, args.email, args.password, **options)
-    except httpx.HTTPError as exc:
-        return exit_code(output.write_invalid([run_error("auth_failed", f"{type(exc).__name__}: {exc}")]))
+        bench, client = _start(args)
+    except InvalidRun as exc:
+        return exit_code(output.write_invalid(exc.errors))
     return exit_code(
         run_benchmark(
             client,
