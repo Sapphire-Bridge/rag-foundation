@@ -24,7 +24,7 @@ _PROVIDER_RESOURCE_RE = re.compile(r"(^|/)(fileSearchStores|files|corpora|operat
 _ONLY_PROVIDER_RESOURCE_RE = re.compile(
     r"(^|/)(fileSearchStores|files|corpora|operations)/[^/.]+(/documents/[^/.]+)?/?$"
 )
-_STORE_RESOURCE_RE = re.compile(r"(?:^|[/=])(fileSearchStores/[^/?#&]+)")
+_STORE_RESOURCE_RE = re.compile(r"(?<![\w.-])(fileSearchStores/[^/?#&;\s]+)")
 # A location inside other text, such as "See gs://bucket/a.md", "in /srv/a.md" or "(/srv/a.md)".
 _EMBEDDED_LOCATION_RE = re.compile(
     r"[a-z][a-z0-9+.-]+:/"
@@ -60,6 +60,15 @@ def _decode(text: Any) -> Optional[str]:
     return unicodedata.normalize("NFC", text.replace("\\", "/"))
 
 
+def _plain_text(value: Any) -> str:
+    """Like `_decode`, but for comparisons only: every text has a result, so it must not be shown."""
+    text = value if isinstance(value, str) else ""
+    for _ in range(_MAX_DECODING_ROUNDS):
+        text = unquote(text)
+    text = "".join(c if c.isprintable() else " " for c in text)
+    return unicodedata.normalize("NFC", text.replace("\\", "/")).strip()
+
+
 def _parse_location(uri: Any) -> Optional[tuple[list[str], bool]]:
     """Path segments of a provider URI, and whether the folders are internal. None if it names no file."""
     path = _decode(uri)
@@ -90,10 +99,7 @@ def named_stores(value: Any) -> set[str]:
 
     Nothing here is shown to anyone, so unlike in `_decode` no encoding makes the text unusable.
     """
-    text = value if isinstance(value, str) else ""
-    for _ in range(_MAX_DECODING_ROUNDS):
-        text = unquote(text)
-    return set(_STORE_RESOURCE_RE.findall(text.replace("\\", "/")))
+    return set(_STORE_RESOURCE_RE.findall(_plain_text(value)))
 
 
 def _is_shortened(value: Any, sent: Optional[str]) -> bool:
@@ -143,17 +149,34 @@ def _is_same_name(reference: str, name: str) -> bool:
     return ref == key or bool(dot) and ref == stem and "." not in ref.rsplit("/", 1)[-1]
 
 
-def _title_as_path(title: Any) -> Optional[str]:
-    """
-    A title that looks like a location, but as a whole could be a document name. None for all others.
+def _filename(path: str) -> str:
+    return path.rsplit("/", 1)[-1]
 
-    "Policies (2026)/HR/salary.md" looks like text followed by "/HR/salary.md". Only the names
-    in the store tell what it is.
+
+def _possible_names(title: str) -> list[str]:
     """
-    if not isinstance(title, str) or not _looks_like_location(title):
-        return None
-    location = _parse_location(re.split(r"[?#]", title, maxsplit=1)[0])
-    return "/".join(location[0]) if location and not location[1] else None
+    Document names that a title as a whole may stand for, although it looks like a location.
+
+    "Policies (2026)/HR/salary.md" looks like text followed by "/HR/salary.md", and "C#/salary"
+    like a fragment. Only the names in the store tell what they are.
+    """
+    whole = _plain_text(title)
+    without_query = re.sub(r"(\.[a-z0-9]{1,8})[?#;].*$|[?#;&][\w.~%-]+=.*$", r"\1", whole, flags=re.IGNORECASE)
+    return list(dict.fromkeys(name for name in (title.strip(), whole, without_query.strip()) if name))
+
+
+def _possible_files(title: str) -> set[str]:
+    """File names that a title or a location in it ends with."""
+    ends = [*_possible_names(title), re.split(r"[?#]", _plain_text(title), maxsplit=1)[0].strip()]
+    return {name for end in ends if (name := _filename(end).strip().rstrip(")]}>\"'\u201c\u201d\u2019\u00bb"))}
+
+
+def _needs_all_names(text: str) -> bool:
+    """Whether only the document names in the store can tell if this text means one of them."""
+    if not _looks_like_location(text) or _ONLY_PROVIDER_RESOURCE_RE.search(_plain_text(text)):
+        return False
+    location = _parse_location(text)
+    return not (location and location[1]) and not re.match(r"[a-z][a-z0-9+.-]+:/", text.strip(), re.IGNORECASE)
 
 
 def similar_names(read_names: Callable[[], Iterable[str]], candidates: Collection[str]) -> set[str]:
@@ -162,10 +185,10 @@ def similar_names(read_names: Callable[[], Iterable[str]], candidates: Collectio
 
     `read_names` returns all names. It is called only if there is such a title, which is rare.
     """
-    files = [path.rsplit("/", 1)[-1] for candidate in candidates if (path := _title_as_path(candidate))]
+    files = {file for candidate in candidates if _needs_all_names(candidate) for file in _possible_files(candidate)}
     if not files:
         return set()
-    return {name for name in read_names() if any(_is_same_name(file, name.rsplit("/", 1)[-1]) for file in files)}
+    return {name for name in read_names() if any(_is_same_name(file, _filename(name)) for file in files)}
 
 
 def candidate_names(citation: Mapping[str, Any]) -> set[str]:
@@ -196,23 +219,19 @@ def _public_reference(uri: Any, known_names: Collection[str]) -> dict[str, str]:
     return {**({"uri": known} if known else {}), "filename": segments[-1]}
 
 
-def _may_name_a_file(title: str, known_names: Optional[Collection[str]]) -> bool:
+def _contradicts(title: str, filename: Optional[str], known_names: Optional[Collection[str]]) -> bool:
     """
-    Whether a title that is not shown could be a file name, and not a description or an ID.
+    Whether a title that is not shown may name another document than `filename`, which replaces it.
 
-    If the title is replaced by the name in the URI, this is all that is left of a contradiction.
+    A description or an ID does not. Another folder of the same file is left to `shortened`.
     """
-    text = _decode(re.split(r"[?#]", title, maxsplit=1)[0])
-    if text is None:
-        return True
-    if _ONLY_PROVIDER_RESOURCE_RE.search(text) or _EMBEDDED_LOCATION_RE.search(_SCHEME_RE.sub("", text)):
+    text, files = _plain_text(title), _possible_files(title)
+    if _ONLY_PROVIDER_RESOURCE_RE.search(text) or (filename and any(_is_same_name(f, filename) for f in files)):
         return False
-    filename = text.rsplit("/", 1)[-1]
-    return (
-        known_names is None
-        or bool(_FILE_EXTENSION_RE.search(filename))
-        or any(_is_same_name(filename, name.rsplit("/", 1)[-1]) for name in known_names)
-    )
+    if known_names is None or any(_is_same_name(file, _filename(name)) for file in files for name in known_names):
+        return True
+    in_other_text = _EMBEDDED_LOCATION_RE.search(_SCHEME_RE.sub("", text))
+    return not in_other_text and any(_FILE_EXTENSION_RE.search(file) for file in files)
 
 
 def _public_title(title: Any, reference: Mapping[str, str], known_names: Optional[Collection[str]]) -> tuple[str, bool]:
@@ -223,14 +242,15 @@ def _public_title(title: Any, reference: Mapping[str, str], known_names: Optiona
     names = known_names or ()
     if unicodedata.normalize("NFC", title.strip()) in names or not _looks_like_location(title):
         return title, False
-    if path := _title_as_path(title):
-        same = [path] if path in names else [name for name in names if _is_same_name(path, name)]
-        if len(same) == 1:
-            return same[0], False
-    elif _parse_location(title):  # a storage location with a file name of its own
+    location = _parse_location(title)
+    if location and location[1]:  # a storage location with a file name of its own
         named = _public_reference(title, names)
         return named.get("uri") or named["filename"], False
-    return fallback, _may_name_a_file(title, known_names)
+    for possible in _possible_names(title):
+        same = [possible] if possible in names else [name for name in names if _is_same_name(possible, name)]
+        if len(same) == 1:
+            return same[0], False
+    return fallback, _contradicts(title, reference.get("filename"), known_names)
 
 
 def public_source(

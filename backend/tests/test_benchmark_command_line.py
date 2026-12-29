@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -71,6 +72,9 @@ def _run(work: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
         ("--timeout 1s --out-dir=", 2),
         ("--out-dir=", 2),
         ("--results separate", 2),
+        ("--base-dir separate", 2),
+        ("--config-dir=separate --timeout 1s", 2),
+        ("--skip-uploads separate", 2),
         ("separate", 2),
         ("--timeout 1s separate", 2),
         ("--out-dir separate folder", 2),  # a path with a space, but without quotes
@@ -81,7 +85,7 @@ def _run(work: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
 def test_help_or_an_unclear_target_changes_no_file(work, arguments, code):
     before = _files(work)
 
-    process = _run(work, *arguments.split())
+    process = _run(work, *shlex.split(arguments))
 
     assert process.returncode == code, process.stderr
     assert _files(work) == before
@@ -94,11 +98,12 @@ def test_help_or_an_unclear_target_changes_no_file(work, arguments, code):
         ("--limit 1.5", {}, "invalid_arguments"),
         ("--skip-uploads", {}, "invalid_arguments"),
         ("--timeout", {}, "invalid_arguments"),
+        ("--password '' --timeout 1s", {}, "invalid_arguments"),  # an unset variable
         ("--base-url http://127.0.0.1:bad", {}, "backend_error"),
         ("", {"concurrency": float("inf")}, "invalid_config"),
         ("", {"max_questions": "many"}, "invalid_config"),
     ],
-    ids=["timeout", "limit", "skip-uploads", "no-value", "bad-url", "concurrency", "max-questions"],
+    ids=["timeout", "limit", "skip-uploads", "no-value", "empty-value", "bad-url", "concurrency", "max-questions"],
 )
 @pytest.mark.parametrize(
     ("target", "folder"),
@@ -117,7 +122,7 @@ def test_failed_start_replaces_only_the_results_in_its_folder(work, arguments, o
     before = _files(work)
 
     # The tested option comes last, because "--timeout" must stay without a value.
-    process = _run(work, "--token", TOKEN, "--config", str(config), *target.split(), *arguments.split())
+    process = _run(work, "--token", TOKEN, "--config", str(config), *target.split(), *shlex.split(arguments))
 
     after = _files(work)
     assert process.returncode == 2, process.stderr

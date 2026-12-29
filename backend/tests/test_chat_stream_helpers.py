@@ -8,7 +8,6 @@ import pytest
 
 from app.models import ChatHistory, ChatSession, Document, QueryLog, Store, User
 from app.routes import chat as chat_routes
-from app.services.citations import similar_names
 from tests.fixtures.benchmark import source_frames
 
 
@@ -298,16 +297,35 @@ def test_document_names_come_only_from_the_queried_stores(session_factory, db_se
     assert names == {"own.md"}
 
 
+@pytest.mark.parametrize(
+    "uri",
+    [
+        " fileSearchStores/b/documents/2",
+        "\tfileSearchStores/b/documents/2",
+        "https://svc.invalid/x#fileSearchStores/b/documents/2",
+        "https://svc.invalid/x?name=fileSearchStores%2Fb%2Fdocuments%2F2",
+    ],
+)
+def test_another_store_is_noticed_wherever_the_uri_names_it(uri):
+    source = {"title": "memo.md", "store": "fileSearchStores/a", "uri": uri}
+
+    assert source_frames(source, stores={"fileSearchStores/a": 1}, names={"memo.md"}) == ""
+    own = {**source, "uri": uri.replace("Stores/b", "Stores/a").replace("Stores%2Fb", "Stores%2Fa") + " "}
+    assert source_frames(own, stores={"fileSearchStores/a": 1}, names={"memo.md"}) != ""
+
+
 def test_all_document_names_are_read_only_for_a_title_that_needs_them():
     def read_names() -> list[str]:
         reads.append(1)
         return ["Policies (2026)/HR/salary.md", "memo.md"]
 
     reads: list[int] = []
-    usual = {"memo", "beta/policy.md", "gs://bucket/7/policy.md", "Section A.B", "See gs://bucket/a.md"}
+    usual = {"memo", "beta/policy.md", "gs://bucket/7/policy.md", "/srv/7/policy.md", "Section A.B", "files/abc123"}
 
-    assert (similar_names(read_names, usual), reads) == (set(), [])
-    assert similar_names(read_names, usual | {"Policies (2026)/HR/SALARY"}) == {"Policies (2026)/HR/salary.md"}
+    assert (chat_routes.similar_names(read_names, usual), reads) == (set(), [])
+    assert chat_routes.similar_names(read_names, usual | {"Policies (2026)/HR/SALARY"}) == {
+        "Policies (2026)/HR/salary.md"
+    }
 
 
 def test_finish_frame_exposes_frontend_usage_contract():

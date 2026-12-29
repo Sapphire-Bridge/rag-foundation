@@ -61,18 +61,21 @@ _SOURCE_WORDS = (
     r"|above|relevant|current|documents?|documentation|context|texts?|sources?|files?|materials?|excerpts?|passages?"
     r"|information|contents?|knowledge|base|search|results?|data|store)"
 )
-# Up to two more words can name the source: "the insurance documents", "the Claims Handling
-# Guide". A claim needs more: "in the contract AWS stores data", "in practice AWS stores data".
-_NAMED_SOURCE = (
-    r"(((the|your|our|my|all|any) )?((provided|given|available|supplied|uploaded|retrieved|attached|relevant|current) )?"
-    r"((?!(is|are|was|were|be|has|have|had|it|they|we|he|she|i)\b)[\w'&-]+ ){0,2}"
+# More words can name the source: "the insurance documents", "the Claims Handling Guide". A claim
+# needs a place, a subject and a verb: "in the contract AWS stores data", "in practice AXA policies".
+_SOURCE_NAME_WORD = r"((?!(is|are|was|were|be|has|have|had|it|they|we|he|she|i)\b)[\w&-]+ )"
+_DETERMINER = (
+    r"((the|your|our|my|all|any) )((provided|given|available|supplied|uploaded|retrieved|attached|relevant|current) )?"
+)
+_SOURCE_NOUN = (
     r"(documents?|documentation|context|texts?|sources?|files?|materials?|excerpts?|passages?|information|contents?"
     r"|contracts?|agreements?|polic(y|ies)|guides?|handbooks?|manuals?|reports?)"
-    r"( (you )?(provided|given|available|supplied|uploaded|have))?)"
+    r"( (you )?(provided|given|available|supplied|uploaded|have))?"
 )
 _FRAGMENT_RE = re.compile(
     rf"^(based on|according to|in|from|within|for|about)( {_SOURCE_WORDS})+$"
-    rf"|^(based on|according to|in|from|within) {_NAMED_SOURCE}$"
+    rf"|^(based on|according to) ({_DETERMINER}{_SOURCE_NAME_WORD}{{0,2}}|{_SOURCE_NAME_WORD}?){_SOURCE_NOUN}$"
+    rf"|^(in|from|within) {_DETERMINER}{_SOURCE_NAME_WORD}?{_SOURCE_NOUN}$"
     r"|^in (fact|short|summary|conclusion|general|this case)$"
     r"|^(regarding|concerning|about|for|or|nor) (the|a|an|any|this|that|your|its|their) [\w'-]+$"
     r"|^(the|a|an|any|its|their) [\w'-]+$",

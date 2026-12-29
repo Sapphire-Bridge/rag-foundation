@@ -26,7 +26,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, AsyncIterable, AsyncIterator, Coroutine, NoReturn, Optional, TypeVar
+from typing import Any, AsyncIterable, AsyncIterator, Collection, Coroutine, Iterable, NoReturn, Optional, TypeVar
 
 import httpx
 
@@ -491,11 +491,13 @@ def exit_code(summary: dict[str, Any]) -> int:
     return 1 if summary["error_count"] else 0
 
 
-def _load_questions(path: Path, limit: Optional[int]) -> list[dict[str, Any]]:
+def _load_questions(path: Path, limit: Optional[int]) -> tuple[list[dict[str, Any]], list[Any]]:
+    """The questions to run, and the `store` value of every question in the file."""
     try:
         questions = _read_jsonl(path)
     except (OSError, ValueError) as exc:
         raise InvalidRun([run_error("invalid_questions", f"Cannot read {path}: {exc}")]) from exc
+    all_keys = [q["store"] for q in questions if isinstance(q, dict) and q.get("store")]
     if limit is not None:
         questions = questions[:limit]
     if not questions:
@@ -512,35 +514,36 @@ def _load_questions(path: Path, limit: Optional[int]) -> list[dict[str, Any]]:
         seen.add(str(record["id"]))
     if errors:
         raise InvalidRun(errors)
-    return questions
+    return questions, all_keys
 
 
 def _paths_per_store(
-    client: ApiClient, bench: BenchmarkDef, store_ids: dict[Any, int]
+    client: ApiClient, bench: BenchmarkDef, keys: Iterable[Any], store_ids: Collection[int]
 ) -> tuple[dict[int, list[Path]], list[dict[str, Any]]]:
     """
     Every path the configuration gives for each used store, whatever name it uses there.
 
-    `store_ids` holds only the names that the questions of this run use. The others can mean
-    the same stores, so each configured name is looked up, too: the main store by its ID or
-    display name, a name in `docs_path_per_store` by display name and by ID.
+    `keys` are the `store` values of all questions, also of those that this run leaves out: they
+    say whether "1" is a name or an ID. Otherwise it is a display name, or else an ID.
     """
     rows = client.list_stores()
 
-    def find(name: str) -> set[int]:
-        named = [int(r["id"]) for r in rows if r.get("display_name") == name][:1]  # like ApiClient.find_store
-        if name == bench.display_name:
-            return {bench.store_id} if bench.store_id else set(named)
-        return {*named, *(int(r["id"]) for r in rows if str(r["id"]) == name)}
+    def ids(field: str, value: Any) -> list[int]:
+        return [int(row["id"]) for row in rows if str(row.get(field)) == str(value)]
 
-    asked: dict[str, set[int]] = {}
-    for key, store_id in store_ids.items():
-        asked.setdefault(bench.display_name if key is None else str(key), set()).add(store_id)
-    paths: dict[int, list[Path]] = {store_id: [] for store_id in store_ids.values()}
+    def find(name: str) -> set[int]:
+        if name == bench.display_name:
+            return {bench.store_id} if bench.store_id else set(ids("display_name", name)[:1])
+        # As in _prepare_stores: a number is an ID, a text is a display name.
+        asked = [("id" if isinstance(key, int) else "display_name", key) for key in keys if str(key) == name]
+        found = {store_id for field, key in asked for store_id in ids(field, key)[:1]}
+        return found or set(ids("display_name", name) or ids("id", name))
+
+    paths: dict[int, list[Path]] = {store_id: [] for store_id in store_ids}
     configured = [(bench.display_name, bench.docs_path), *bench.docs_path_per_store.items()]
     errors = []
     for name, path in configured:
-        used = (find(name) | asked.get(name, set())) & paths.keys()
+        used = find(name) & paths.keys()
         if path is None or not used:
             continue
         if not path.is_dir():  # before resolving: "docs/missing/.." is not the same as "docs"
@@ -551,14 +554,19 @@ def _paths_per_store(
 
 
 def _prepare_stores(
-    client: ApiClient, bench: BenchmarkDef, questions: list[dict[str, Any]], upload: bool, max_upload_mb: int
+    client: ApiClient,
+    bench: BenchmarkDef,
+    questions: list[dict[str, Any]],
+    all_keys: Iterable[Any],
+    upload: bool,
+    max_upload_mb: int,
 ) -> dict[Any, PreparedStore]:
     """
     Prepare every store the questions use, once and before any question runs.
 
     The key is the `store` value of the question, None for the default store. Several keys
     can mean the same store. What they require is put together first, so that the result
-    does not depend on the order of the questions.
+    does not depend on the order of the questions. `all_keys` has the keys of left out questions, too.
     """
     keys = list(dict.fromkeys(q.get("store") or None for q in questions))
     store_ids: dict[Any, int] = {}
@@ -577,7 +585,7 @@ def _prepare_stores(
         names[store_id] = str(store.get("display_name") or key or bench.display_name)
     if errors:
         raise InvalidRun(errors)
-    docs_paths, errors = _paths_per_store(client, bench, store_ids)
+    docs_paths, errors = _paths_per_store(client, bench, all_keys, set(store_ids.values()))
     if errors:
         raise InvalidRun(errors)
     for store_id, paths in docs_paths.items():
@@ -715,9 +723,9 @@ def run_benchmark(
         print(f"[warn] ignored, because the chat API has no such option: {', '.join(bench.ignored_options)}")
     limits = [n for n in (limit, bench.max_questions) if n is not None]
     try:
-        questions = _load_questions(bench.questions_path, min(limits) if limits else None)
+        questions, all_keys = _load_questions(bench.questions_path, min(limits) if limits else None)
         upload = not (bench.skip_upload or force_skip_upload)
-        stores = _prepare_stores(client, bench, questions, upload, max_upload_mb)
+        stores = _prepare_stores(client, bench, questions, all_keys, upload, max_upload_mb)
         gold_ids = [_resolve_gold(q, stores[q.get("store") or None]) for q in questions]
     except InvalidRun as exc:
         return output.write_invalid(exc.errors)
@@ -817,6 +825,18 @@ def _out_dir(value: str) -> str:
     return value
 
 
+def _misspelled(option: str, known: Iterable[str]) -> list[str]:
+    """The known option that a wrong one clearly means. "--base-dir" is another word, not a misspelled "--base-url"."""
+
+    def likeness(other: str) -> float:
+        pairs = list(zip(words, other[2:].split("-"), strict=True)) if other.count("-") == len(words) + 1 else []
+        return min((difflib.SequenceMatcher(None, *pair).ratio() for pair in pairs), default=0)
+
+    words = option.lstrip("-").lower().replace("_", "-").split("-")
+    best = max(known, key=likeness)
+    return [best] if likeness(best) >= 0.8 else []
+
+
 def _intended_output(argv: list[str]) -> Optional[tuple[Path, str]]:
     """
     Output folder and benchmark of a command line that is wrong elsewhere. None if that is not certain.
@@ -838,12 +858,12 @@ def _intended_output(argv: list[str]) -> Optional[tuple[Path, str]]:
             return None
         misspelled = not meant
         if misspelled:
-            meant = difflib.get_close_matches(option.lower().replace("_", "-"), nargs, n=1, cutoff=0.8)
+            meant = _misspelled(option, nargs)
             if not meant or meant == ["--out-dir"]:
                 return None
         # Only a flag takes no value. A negative number is a value, everything else with "-" is an option.
-        is_flag = not misspelled and nargs[meant[0]] == 0
-        if not is_flag and not has_value and rest and re.match(r"[^-]|-\d+$|-\d*\.\d+$", rest[0]):
+        is_flag = nargs[meant[0]] == 0
+        if not is_flag and not has_value and rest and re.match(r"$|[^-]|-\d+$|-\d*\.\d+$", rest[0]):
             value = rest.pop(0)
         if meant == ["--out-dir"]:
             if not value:

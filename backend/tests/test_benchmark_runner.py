@@ -232,6 +232,10 @@ def test_gold_reference_prefers_the_full_path():
         ("I don't know. In the documents AWS provides information.", "unclear"),
         ("I don't know. According to the contract AWS stores files.", "unclear"),
         ("I don't know. According to the contract it is AWS documents.", "unclear"),
+        ("The salary is not stated. In fact there's information.", "unclear"),
+        ("The insurer is not named. In practice AXA policies.", "unclear"),
+        ("I don't know. From AWS come reports.", "unclear"),
+        ("I don't know. Based on AWS hosts files.", "unclear"),
         ("", "answer"),
     ],
 )
