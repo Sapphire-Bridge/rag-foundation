@@ -12,29 +12,73 @@ python -m scripts.benchmark.run_benchmark --bench sample --email you@example.com
 python -m scripts.benchmark.run_benchmark --bench sample --token YOUR_JWT
 ```
 
-Config lives in `benchmarks.yml`; each entry points to a JSONL questions file and optional docs directory (PDFs). Add your PDFs under `docs_path` (or skip to reuse an existing indexed store).
-
-Outputs land in `artifacts/benchmarks/<bench>/`: `results.jsonl`, `results.csv`, `summary.json`. Metrics include EM/F1, refusal handling for empty golds, citation recall (when gold_docs are provided), and latency.
+Config lives in `benchmarks.yml`; each entry points to a JSONL questions file and an optional docs directory.
 
 The `sample` benchmark is self-contained: three fictional insurance documents under `datasets/sample/docs`, six answerable and two unanswerable questions. It needs a running backend, worker and Redis, and `ALLOW_DEV_LOGIN=true` for `--email` without a password.
 
 **Mock mode checks the pipeline, not answer quality.** With `GEMINI_MOCK_MODE=true` the backend echoes the question and always cites "Mock Document", so `citation_hit_rate` and `refusal_rate` are 0 by design. Look at `error_rate` there, and use a real Gemini key for quality scores.
 
-Finished uploads are remembered in `<docs_path>/.uploads.<store>.done`. Delete that file after resetting the database, otherwise the run skips the uploads and queries an empty store.
+## Which runs count
 
-The backend allows 10 chat requests per user and minute by default. The runner retries a 429 only twice within about 6 seconds, so raise `CHAT_RATE_LIMIT_PER_MINUTE` on the backend for larger question sets; otherwise rows end up as `http_error_429`.
+Before the first question, the runner checks every store the questions use. It must hold exactly the files under `docs_path`, all with status `DONE`, and the runner must have uploaded their current content itself. Files are matched by their path relative to `docs_path`, which is also the display name in the store. Hidden files and folders are ignored.
 
-Args (common):
+- Missing files are uploaded, for example after a database reset or with another user.
+- A changed file, an additional or duplicate document, a document that is not indexed, or a document of unknown content ends the run as invalid. The runner never deletes anything: remove the document in the app, or use a new `display_name`. This also applies to stores filled by runner versions before this check.
+- `--skip-upload` uploads nothing, but the same check applies.
+- Without `docs_path`, the runner can only see the document list. The summary then says `"content_verified": false`.
+
+`<docs_path>/.uploads.<store>.done` remembers which content was uploaded as which document. It is only a hint and is compared with the live store on every run. Without it, documents already in the store cannot be verified.
+
+| Exit code | `status` in `summary.json` | Meaning |
+| --- | --- | --- |
+| 0 | `completed` | Every question got a complete answer |
+| 1 | `completed_with_errors` | Some rows have an error status |
+| 2 | `invalid` | No quality metrics; reasons are in `errors` |
+
+Old results are removed at the start. While `summary.json` says `running`, or after an aborted run, `valid` is `false`.
+
+## Outputs
+
+`results.jsonl`, `results.csv` and `summary.json` land in `artifacts/benchmarks/<bench>/`. Rows with a status other than `ok` score 0 in every metric that applies to them and stay in the denominators.
+
+| Metric | Denominator |
+| --- | --- |
+| `em`, `f1` | answerable questions (`answerable_count`) |
+| `em_all_questions`, `f1_all_questions` | all questions; an unanswerable one always scores 0 |
+| `refusal_rate` | unanswerable questions (`unanswerable_count`) |
+| `citation_hit_rate`, `document_recall` | questions with gold documents (`gold_docs_count`) |
+| `avg_latency_ms`, `p95_latency_ms` | complete answers, last attempt only |
+| `avg_total_ms`, `p95_total_ms` | all questions, including failed attempts and waits |
+
+**Citations.** A citation counts only if it names exactly one document of the queried store. `doc_id`, `uri`, `filename` and `title` must agree; `sourceId` is only a position. With `alpha/policy.md` and `beta/policy.md` in the store, the title "policy" is no hit. Each citation in `results.jsonl` has a `resolution`: `resolved`, `ambiguous`, `contradictory`, `unknown_document`, `foreign_store` or `no_reference`. `citation_hit` needs one of the gold documents, `document_recall` is the share of them.
+
+**Refusals** are recognized by English phrases. Every clause must say that the answer is missing. A refusal next to another statement, a number or a hedge ("cannot answer definitively") is `unclear`: it scores 0 and is counted in `refusal_unclear_count`, so check those rows by hand. A statement joined by a comma alone, without a number, is not detected.
+
+**Complete answers.** A row is `ok` only if the stream ends with `finish` and then `[DONE]`. Other statuses include `incomplete_stream`, `sse_error_<code>`, `sse_parse_error`, `timeout` and `http_error_<code>`. The text received so far is kept in `pred_answer`.
+
+## Retries and rate limits
+
+HTTP 429, 500, 502 and 503 are tried up to three times. The runner follows `Retry-After` but waits at most `--retry-budget` seconds per request. Errors after a stream has begun are never retried, because the backend may already have produced an answer.
+
+The backend allows 10 chat requests per user and minute by default. The runner waits for the next window, so larger question sets are slow; raise `CHAT_RATE_LIMIT_PER_MINUTE` on the backend to speed them up. Access tokens expire after 15 minutes by default, and later rows then end as `http_error_401`.
+
+## Args
+
 - `--bench` benchmark key from benchmarks.yml (default: sample)
+- `--config` path to another benchmarks.yml
 - `--base-url` API root (default: http://localhost:8000/api)
 - `--email` / `--password` for login, or `--token` to skip login
 - `--out-dir` override output directory
 - `--limit` cap number of questions
-- `--timeout` per-request timeout seconds
-- `--skip-upload` reuse existing indexed docs (skip uploading docs_path)
+- `--timeout` seconds per attempt, between two chunks and in total (default 60)
+- `--retry-budget` seconds a request may wait for retries (default 150)
+- `--skip-upload` upload nothing; the store is still checked
 - `--max-upload-mb` max file size to upload (default 25)
-- `--model` override model for all questions
+- `--model` model for all questions
 
-Config tips:
-- `benchmarks.yml` supports `display_name`, optional `store_id` (reuse an existing store), `docs_path` (files to upload; cached with .uploads.<store>.done), `docs_path_per_store` mapping for multi-store runs, `skip_upload`, `concurrency`, `top_k`, `language`, `max_questions`, optional `model`.
-- Question JSONL supports `answer`, `aliases`, `unanswerable` (bool), `domain`, `difficulty`, `context_doc`, `expected_behavior`, `gold_docs`/`supporting_docs` (maps doc_id to recall), optional `store` to route a question to a specific store (name or numeric ID), optional `model` per question.
+## Config
+
+- `benchmarks.yml` supports `display_name`, optional `store_id` (use an existing store), `docs_path`, `docs_path_per_store` mapping for multi-store runs, `skip_upload`, `concurrency`, `max_questions`, optional `model`.
+- `top_k` and `language` have no effect, because the chat API has no such options. If a config still sets them, the runner warns and lists them under `ignored_options`.
+- The model is taken from `--model`, then the question, then the config, then the backend default. Rows show `model_requested` and `model`, the one the backend reports.
+- Question JSONL supports `answer`, `aliases`, `unanswerable` (bool), `domain`, `difficulty`, `context_doc`, `expected_behavior`, `gold_docs`/`supporting_docs` (path relative to `docs_path`, or a unique file name), optional `store` to route a question to a specific store (name or numeric ID), optional `model` per question. IDs must be unique.

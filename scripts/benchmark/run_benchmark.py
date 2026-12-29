@@ -20,12 +20,14 @@ import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 import httpx
 
 from .metrics import (
+    classify_refusal,
     em_f1,
     extract_gold_doc_ids,
     mean,
@@ -37,6 +39,8 @@ from .metrics import (
 from .stores import InvalidRun, PreparedStore, prepare_store, run_error
 
 DEFAULT_BASE_URL = "http://localhost:8000/api"
+DEFAULT_TIMEOUT_S = 60.0
+DEFAULT_RETRY_BUDGET_S = 150.0  # two waits of a full rate-limit window
 MAX_ATTEMPTS = 3
 RETRY_STATUS_CODES = frozenset({429, 500, 502, 503})
 POLL_INTERVAL_S = 2.0
@@ -45,7 +49,7 @@ IGNORED_OPTIONS = ("top_k", "language")
 CITATION_FIELDS = ("title", "snippet", "sourceId", "doc_id", "documentId", "uri", "filename", "storeId")
 CSV_FIELDS = (
     "run_id bench id question domain difficulty context_doc expected_behavior pred_answer gold_answer unanswerable "
-    "em f1 refusal_ok citation_hit document_recall latency_ms total_ms wait_ms attempts status "
+    "em f1 refusal_ok refusal_class citation_hit document_recall latency_ms total_ms wait_ms attempts status "
     "model_requested model"
 ).split()
 
@@ -100,18 +104,36 @@ class BenchmarkDef:
         )
 
 
-class _Retry:
-    """Bounded retries of one request."""
+def _retry_after_s(resp: httpx.Response) -> Optional[float]:
+    """Seconds from a Retry-After header, which holds a number or a date."""
+    value = resp.headers.get("Retry-After", "").strip()
+    if value.isdecimal():
+        return float(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    return max(0.0, (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
 
-    def __init__(self) -> None:
+
+class _Retry:
+    """Bounded retries of one request: at most MAX_ATTEMPTS and at most `budget_s` of waiting."""
+
+    def __init__(self, budget_s: float) -> None:
         self.attempts = 1
         self.waited_s = 0.0
+        self._budget_s = budget_s
 
     def wait(self, resp: httpx.Response) -> bool:
         """Wait before the next attempt, or return False if this response is final."""
         if resp.status_code not in RETRY_STATUS_CODES or self.attempts >= MAX_ATTEMPTS:
             return False
-        delay = 2.0**self.attempts
+        retry_after = _retry_after_s(resp)
+        delay = 2.0**self.attempts if retry_after is None else retry_after
+        if self.waited_s + delay > self._budget_s:
+            return False
         time.sleep(delay)
         self.waited_s += delay
         self.attempts += 1
@@ -194,10 +216,12 @@ class ApiClient:
         self,
         base_url: str,
         token: str,
-        timeout: float = 60,
+        timeout: float = DEFAULT_TIMEOUT_S,
+        retry_budget_s: float = DEFAULT_RETRY_BUDGET_S,
     ):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.retry_budget_s = retry_budget_s
         self.session = httpx.Client(
             timeout=timeout,
             headers={
@@ -230,7 +254,7 @@ class ApiClient:
         return cls(base_url, token, **options)
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
-        retry = _Retry()
+        retry = _Retry(self.retry_budget_s)
         while True:
             resp = self.session.request(method, f"{self.base_url}{path}", **kwargs)
             if not retry.wait(resp):
@@ -275,7 +299,9 @@ class ApiClient:
         while True:
             resp = self.session.get(f"{self.base_url}/upload/op-status/{accepted['op_id']}")
             delay = POLL_INTERVAL_S
-            if resp.status_code not in RETRY_STATUS_CODES:
+            if resp.status_code in RETRY_STATUS_CODES:
+                delay = max(delay, _retry_after_s(resp) or 0.0)
+            else:
                 resp.raise_for_status()
                 status = resp.json().get("status")
                 if status in {"DONE", "ERROR"}:
@@ -297,7 +323,7 @@ class ApiClient:
         body: dict[str, Any] = {"question": question, "storeIds": [store_id]}
         if model:
             body["model"] = model
-        retry = _Retry()
+        retry = _Retry(self.retry_budget_s)
         started = time.perf_counter()
         while True:
             attempt_started = time.perf_counter()
@@ -454,6 +480,7 @@ def _score(question: dict[str, Any], gold_ids: set[int], store: PreparedStore, a
         "em": em,
         "f1": f1,
         "refusal_ok": refusal_ok(answer.text if ok else "", unanswerable),
+        "refusal_class": classify_refusal(answer.text) if ok else None,
         "citation_hit": citations.hit if ok or citations.hit is None else 0,
         "document_recall": citations.recall if ok or citations.recall is None else 0.0,
         "citations": [
@@ -482,8 +509,9 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         # Over all questions, where an unanswerable question can only score 0.
         "em_all_questions": mean([r["em"] for r in rows]),
         "f1_all_questions": mean([r["f1"] for r in rows]),
-        # Over unanswerable questions.
+        # Over unanswerable questions. Unclear refusals count as 0.
         "refusal_ok_count": sum(r["refusal_ok"] for r in unanswerable),
+        "refusal_unclear_count": sum(r["refusal_class"] == "unclear" for r in unanswerable),
         "refusal_rate": mean([r["refusal_ok"] for r in unanswerable]) if unanswerable else None,
         # Over questions with gold documents: any gold document cited, and the share of them.
         "citation_hit_count": sum(r["citation_hit"] for r in with_gold),
@@ -535,7 +563,7 @@ def run_benchmark(
 
     def run_one(question: dict[str, Any], gold: set[int]) -> dict[str, Any]:
         store = stores[question.get("store") or None]
-        requested = question.get("model") or model or bench.model
+        requested = model or question.get("model") or bench.model
         answer = client.ask(store.id, question["question"], timeout=timeout, model=requested)
         return {
             "run_id": output.head["run_id"],
@@ -593,10 +621,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--token", help="Existing bearer token (skips login)")
     p.add_argument("--out-dir", help="Output directory (defaults to artifacts/benchmarks/<bench>)")
     p.add_argument("--limit", type=int, help="Limit number of questions")
-    p.add_argument("--timeout", type=float, default=60, help="Seconds per attempt (default 60)")
+    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="Seconds per attempt (default 60)")
+    p.add_argument(
+        "--retry-budget",
+        type=float,
+        default=DEFAULT_RETRY_BUDGET_S,
+        help="Seconds a request may wait in total for retries after HTTP 429/500/502/503 (default 150)",
+    )
     p.add_argument("--skip-upload", action="store_true", help="Upload nothing; the store is still checked")
     p.add_argument("--max-upload-mb", type=int, default=25, help="Max upload size per file (MB)")
-    p.add_argument("--model", help="Override model to use for all questions")
+    p.add_argument("--model", help="Model for all questions, before per-question and config models")
     return p.parse_args()
 
 
@@ -610,7 +644,7 @@ def main() -> int:
     bench = BenchmarkDef.from_dict(args.bench, cfg[args.bench])
     out_dir = Path(args.out_dir) if args.out_dir else Path("artifacts/benchmarks") / bench.name
     output = RunOutput(out_dir, bench)  # before login, so that old results never outlive a failed start
-    options = {"timeout": args.timeout}
+    options = {"timeout": args.timeout, "retry_budget_s": args.retry_budget}
     try:
         if args.token:
             client = ApiClient(args.base_url, args.token, **options)

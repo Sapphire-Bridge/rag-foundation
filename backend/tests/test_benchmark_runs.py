@@ -394,7 +394,7 @@ def test_denominators_of_a_perfect_sample_run(tmp_path, fail_q1):
         if fail_q1 and question["id"] == "q1":
             return delta(question["answer"])
         if question.get("unanswerable"):
-            return answer("I do not know.")
+            return answer("The documents do not specify this.")
         return answer(question["answer"], {"title": question["gold_docs"][0]})
 
     summary = bench.run(FakeBackend(reply=reply))
@@ -407,6 +407,53 @@ def test_denominators_of_a_perfect_sample_run(tmp_path, fail_q1):
     assert (summary["refusal_ok_count"], summary["refusal_rate"]) == (2, 1.0)
     assert (summary["error_count"], summary["error_rate"]) == (8 - right - 2, (8 - right - 2) / 8)
     assert [row["id"] for row in bench.rows()] == [f"q{i}" for i in range(1, 9)]
+
+
+def test_unclear_refusal_scores_zero_and_is_counted(tmp_path):
+    text = "I cannot answer definitively, but the salary is 100,000 euros."
+    bench = Bench(tmp_path, [_question(answer="", unanswerable=True)], {"a.md": "a"})
+    summary = bench.run(FakeBackend(reply=lambda _q, _s: answer(text)))
+
+    assert (summary["refusal_rate"], summary["refusal_unclear_count"], summary["em"]) == (0, 1, None)
+
+
+def _codes(*codes: int, headers: dict[str, str] | None = None) -> Any:
+    remaining = list(codes)
+
+    def reply(_question: str, _store: int) -> str | httpx.Response:
+        code = remaining.pop(0)
+        return answer("14") if code == 200 else httpx.Response(code, headers=headers)
+
+    return reply
+
+
+@pytest.mark.parametrize(
+    ("codes", "retry_after", "expected_waits", "status"),
+    [
+        ((503, 200), None, [2.0], "ok"),
+        ((429, 503, 200), None, [2.0, 4.0], "ok"),
+        ((429, 200), "60", [60.0], "ok"),
+        ((429, 429, 200), "60", [60.0, 60.0], "ok"),
+        ((429, 429, 429), "60", [60.0, 60.0], "http_error_429"),
+        ((429,), "3600", [], "http_error_429"),
+        ((503,), "Wed, 21 Oct 2099 07:28:00 GMT", [], "http_error_503"),
+        ((503, 200), "Wed, 21 Oct 2015 07:28:00 GMT", [0.0], "ok"),
+        ((400,), None, [], "http_error_400"),
+    ],
+)
+def test_chat_retries_are_bounded_and_follow_retry_after(tmp_path, waits, codes, retry_after, expected_waits, status):
+    headers = {"Retry-After": retry_after} if retry_after else None
+    backend = FakeBackend(reply=_codes(*codes, headers=headers))
+    bench = Bench(tmp_path, [_question()], {"a.md": "a"})
+
+    summary = bench.run(backend)
+
+    row = bench.rows()[0]
+    assert waits == expected_waits
+    assert (row["status"], row["attempts"], len(backend.chats)) == (status, len(codes), len(codes))
+    assert (row["wait_ms"], summary["total_wait_ms"]) == (sum(expected_waits) * 1000, sum(expected_waits) * 1000)
+    assert row["total_ms"] >= row["latency_ms"] > 0
+    assert summary["error_rate"] == (0 if status == "ok" else 1)
 
 
 @pytest.mark.parametrize(("timeout", "expected"), [(None, 60.0), (7, 7)])
@@ -424,6 +471,26 @@ def test_timeout_is_effective_by_default(tmp_path, monkeypatch, timeout, expecte
     Bench(tmp_path, [_question()], {"a.md": "a"}).run(backend, timeout=timeout)
 
     assert seen == [expected]
+
+
+@pytest.mark.parametrize(
+    ("override", "in_question", "in_config", "expected"),
+    [
+        ("cli", "question", "config", "cli"),
+        (None, "question", "config", "question"),
+        (None, None, "config", "config"),
+        (None, None, None, None),
+    ],
+)
+def test_model_precedence_and_effective_model(tmp_path, override, in_question, in_config, expected):
+    backend = FakeBackend(reply=lambda _q, _s: answer("14"))
+    bench = Bench(tmp_path, [_question(model=in_question)], {"a.md": "a"}, {"model": in_config})
+
+    summary = bench.run(backend, model=override)
+
+    row = bench.rows()[0]
+    assert (backend.chats[0].get("model"), row["model_requested"]) == (expected, expected)
+    assert (row["model"], summary["models_used"]) == ("gemini-2.5-flash", ["gemini-2.5-flash"])
 
 
 def test_options_without_effect_are_not_reported_as_configuration(tmp_path):

@@ -133,6 +133,29 @@ def test_gold_reference_prefers_the_full_path():
     assert metrics.resolve_gold_document("gamma/policy.md", inventory) == set()
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("The documents do not specify this.", "refusal"),
+        ("I don't know.", "refusal"),
+        ("I\u2019m sorry, but I cannot find this in the documents.", "refusal"),
+        ("The annual salary is not specified in the provided documents. Please contact HR.", "refusal"),
+        ("There is no information about the cloud provider.", "refusal"),
+        ("I cannot answer definitively, but the salary is 100,000 euros.", "unclear"),
+        ("I cannot answer definitively.", "unclear"),
+        ("I'm not sure; AWS hosts it.", "unclear"),
+        ("No information is given, the salary is 100,000 euros.", "unclear"),
+        ("The documents do not mention it. The system runs on AWS.", "unclear"),
+        ("The system runs on AWS.", "answer"),
+        ("", "answer"),
+    ],
+)
+def test_refusal_needs_every_clause_to_refuse(text, expected):
+    assert metrics.classify_refusal(text) == expected
+    assert metrics.refusal_ok(text, True) == (1 if expected == "refusal" else 0)
+    assert metrics.refusal_ok(text, False) is None
+
+
 CONTENT = bytes(range(256)) * 75 + b"\r\n--boundary\x00\nEND"
 
 
@@ -161,7 +184,7 @@ def test_upload_sends_identical_content_on_every_attempt(tmp_path, monkeypatch, 
             client.upload_and_poll(1, doc, max_mb=25)
 
     assert attempts == [({"storeId": "1", "displayName": "policy.md"}, "policy.md", CONTENT)] * len(codes)
-    assert waits == [2.0, 4.0][: len(codes) - 1]
+    assert waits == [60.0] * (len(codes) - 1)
 
 
 def test_upload_polling_survives_429_and_503_without_a_second_upload(tmp_path, monkeypatch):
@@ -186,7 +209,7 @@ def test_upload_polling_survives_429_and_503_without_a_second_upload(tmp_path, m
         return httpx.Response(200, json={"op_id": "doc-1", "document_id": 1})
 
     assert api_client(handler).upload_and_poll(1, doc, max_mb=25) is True
-    assert (len(uploads), waits) == (1, [2.0, 2.0, 2.0])
+    assert (len(uploads), waits) == (1, [30.0, 2.0, 2.0])
 
 
 # --- Sample benchmark ---

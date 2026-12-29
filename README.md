@@ -191,7 +191,7 @@ backups and log retention via your hosting provider.
 
 ## Known Limitations & Roadmap
 
-- Benchmarks: The benchmark harness currently ignores upload failures in its final metrics, and latency stats reflect successful requests only.
+- Benchmarks: Refusals are recognized by English phrases only, and mock mode checks the pipeline, not answer quality. See `scripts/benchmark/README.md`.
 - Metadata Filters: Metadata filters are fully functional in the backend, but the benchmark runner does not yet stress-test complex filter combinations.
 
 ## API Documentation

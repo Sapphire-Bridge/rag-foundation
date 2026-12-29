@@ -5,9 +5,27 @@ import unicodedata
 from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
 
 ARTICLES = {"a", "an", "the"}
-REFUSAL_RE = re.compile(
-    r"(i (do not|don't) know|cannot (find|answer)|no answer|no information|not sure|can't find)",
+# Heuristics for English answers. A refusal says that the answer is missing.
+_REFUSAL_RE = re.compile(
+    r"\bi (do not|don't) (know|have)\b"
+    r"|\b(can not|cannot|can't|could not|couldn't|unable to|not able to) "
+    r"(find|answer|determine|provide|locate|tell|say|be (found|determined|answered))\b"
+    r"|\bno (specific |relevant |further )?(answer|information|details|mention|data|indication)\b"
+    r"|\bnot sure\b"
+    r"|\b(is|are|was|were) not (specified|stated|mentioned|included|provided|available|given|disclosed|covered"
+    r"|known|listed|named|documented|described|identified)\b"
+    r"|\b(isn't|aren't|wasn't|weren't) (specified|stated|mentioned|included|provided|available|given|covered|listed)\b"
+    r"|\b(documents?|context|texts?|sources?|files?|materials?|excerpts?|passages?|information|content|they|it)\b.*"
+    r"\b(do|does|did)(n't| not) (specify|state|mention|contain|include|say|provide|indicate|cover|address|disclose"
+    r"|list|give|name|identify|describe|discuss)\b",
     re.IGNORECASE,
+)
+_HEDGE_RE = re.compile(
+    r"\b(definitively|definitely|exactly|precisely|conclusively|fully|completely|certainty|for sure)\b", re.IGNORECASE
+)
+_POLITE_RE = re.compile(r"^((i'm|i am|we are|we're) )?sorry$|^(please|feel free|let me know)\b", re.IGNORECASE)
+_CLAUSE_RE = re.compile(
+    r"[.!?;:\n]+(?:\s+|$)|[,\s]+(?:but|however|although|though|nevertheless|yet|still)\b[,\s]*", re.IGNORECASE
 )
 
 # Extensions that make a reference name one file. "report.v2" has none of them.
@@ -61,14 +79,35 @@ def em_f1(pred: str, gold: Optional[str], aliases: Optional[Iterable[str]] = Non
     return em, best_f1
 
 
-def is_refusal(text: str) -> bool:
-    return bool(REFUSAL_RE.search(text or ""))
+def classify_refusal(text: str) -> str:
+    """
+    Return "refusal", "answer" or "unclear".
+
+    Every clause of a refusal must say that the answer is missing. A refusal next to a
+    further statement, a number or a hedge ("cannot answer definitively") is "unclear"
+    and needs a human look. Known limit: a statement joined by a comma alone, without
+    a number, is not separated from the refusal.
+    """
+    refused = doubtful = False
+    for clause in _CLAUSE_RE.split((text or "").replace("’", "'")):
+        clause = clause.strip(" ,\"'*_-")
+        if not clause:
+            continue
+        has_number = bool(re.search(r"\d", clause))
+        if _REFUSAL_RE.search(clause):
+            refused = True
+            doubtful = doubtful or has_number or bool(_HEDGE_RE.search(clause))
+        elif has_number or not _POLITE_RE.search(clause):
+            doubtful = True
+    if not refused:
+        return "answer"
+    return "unclear" if doubtful else "refusal"
 
 
 def refusal_ok(pred: str, unanswerable: bool) -> Optional[int]:
     if not unanswerable:
         return None
-    return 1 if is_refusal(pred) else 0
+    return 1 if classify_refusal(pred) == "refusal" else 0
 
 
 def extract_gold_doc_ids(rec: dict) -> list[str]:
