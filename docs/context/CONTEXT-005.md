@@ -4,7 +4,7 @@ Scope (files covered)
 - scripts/benchmark/run_benchmark.py — CLI: auth → ensure/create store → optional uploads → chat SSE → metrics/output
 - scripts/benchmark/metrics.py — EM/F1 normalization, refusal detection, citation-hit, mean/p95 helpers
 - scripts/benchmark/benchmarks.yml — Benchmark definitions (store display_name/id, questions path, docs path/per-store docs, concurrency/top_k/language/max_questions/model)
-- scripts/benchmark/datasets/sample/* — Sample questions JSONL (with gold docs) scaffold
+- scripts/benchmark/datasets/sample/* — Sample questions JSONL (with gold docs) and the three fictional documents they refer to
 - scripts/benchmark/README.md — Usage/args overview
 
 Behavior & Flow

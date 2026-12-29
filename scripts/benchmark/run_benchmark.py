@@ -135,8 +135,8 @@ class ApiClient:
         size_mb = file_path.stat().st_size / (1024 * 1024)
         if size_mb > max_mb:
             raise RuntimeError(f"File {file_path} exceeds max upload size {max_mb} MB")
-        with file_path.open("rb") as fh:
-            files = {"file": (file_path.name, fh, mime)}
+        # Bytes instead of a file handle: a retry must send the full content again.
+        files = {"file": (file_path.name, file_path.read_bytes(), mime)}
         data = {"storeId": str(store_id), "displayName": file_path.stem}
         # Best-effort retry on transient errors.
         attempt = 0
@@ -243,7 +243,8 @@ def _upload_docs(
     if not docs_path.exists():
         print(f"[warn] docs_path {docs_path} does not exist; skipping uploads")
         return
-    files = sorted(p for p in docs_path.glob("**/*") if p.is_file())
+    # Hidden files are never documents (.DS_Store, our own .uploads.<store>.done sentinels).
+    files = sorted(p for p in docs_path.glob("**/*") if p.is_file() and not p.name.startswith("."))
     if not files:
         print(f"[info] no files found under {docs_path}, skipping uploads")
         return

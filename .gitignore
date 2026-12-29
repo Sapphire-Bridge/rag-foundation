@@ -42,3 +42,7 @@ script.md
 open-projects/
 semgrep.sarif
 audit_result.json
+
+# Benchmark runs
+/artifacts/benchmarks/
+.uploads.*.done
