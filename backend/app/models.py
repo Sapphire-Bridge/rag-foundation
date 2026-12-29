@@ -82,6 +82,8 @@ class Document(SoftDeleteMixin, Base):
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     display_name: Mapped[str] = mapped_column(String(255), nullable=True)
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Hash of the received bytes. NULL for documents uploaded before this column existed.
+    content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[DocumentStatus] = mapped_column(
         DocumentStatusEnumType,
         nullable=False,

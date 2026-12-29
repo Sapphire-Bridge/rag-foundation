@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import uuid
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from app.auth import get_current_user
 from app.config import settings
 from app.costs import IndexCostResult
-from app.models import Store, User, Budget
+from app.models import Budget, Document, Store, User
 import app.routes.uploads as uploads_routes
 
 
@@ -172,3 +174,38 @@ def test_upload_budget_hold_blocks_when_near_limit(client, db_session):
         settings.BUDGET_HOLD_USD = original_hold
         uploads_routes.calc_index_cost = original_calc
         client.app.dependency_overrides.pop(get_current_user, None)
+
+
+def test_checksum_covers_the_received_bytes_and_is_listed(authed_client, store_record, monkeypatch):
+    client, _ = authed_client
+    settings.ALLOWED_UPLOAD_MIMES = ["text/plain"]
+    content = bytes(range(256)) * 5000  # more than one read block
+    staged: list[bytes] = []
+
+    async def enqueue(_store_id: int, _doc_id: int, tmp_path: str) -> None:
+        staged.append(Path(tmp_path).read_bytes())
+
+    monkeypatch.setattr(uploads_routes, "has_ingestion_queue", lambda: True)
+    monkeypatch.setattr(uploads_routes, "enqueue_ingestion_job", enqueue)
+    resp = client.post(
+        "/api/upload",
+        data={"storeId": str(store_record.id)},
+        files={"file": ("a.txt", content, "text/plain")},
+        headers=_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+
+    [document] = client.get(f"/api/documents/store/{store_record.id}", headers=_headers()).json()
+
+    assert staged == [content]
+    assert document["content_sha256"] == hashlib.sha256(content).hexdigest()
+
+
+def test_older_document_is_listed_without_a_checksum(authed_client, store_record, db_session):
+    client, _ = authed_client
+    db_session.add(Document(store_id=store_record.id, filename="old.txt", size_bytes=3))
+    db_session.commit()
+
+    [document] = client.get(f"/api/documents/store/{store_record.id}", headers=_headers()).json()
+
+    assert document["content_sha256"] is None

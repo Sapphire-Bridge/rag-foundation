@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import os
 import re
 import uuid
@@ -165,6 +166,7 @@ async def upload(
     fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
 
     size = 0
+    content_hash = hashlib.sha256()
     try:
         with os.fdopen(fd, "wb") as w:
             while True:
@@ -182,6 +184,7 @@ async def upload(
                         logging.warning("Failed to remove temp file %s: %s", tmp_path, exc)
                     raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="File too large")
                 w.write(chunk)
+                content_hash.update(chunk)
     except Exception:
         # Clean up on error
         try:
@@ -233,7 +236,12 @@ async def upload(
             raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail="Monthly budget exceeded")
 
     doc = Document(
-        store_id=store.id, filename=safe_name, display_name=displayName, size_bytes=size, status=DocumentStatus.PENDING
+        store_id=store.id,
+        filename=safe_name,
+        display_name=displayName,
+        size_bytes=size,
+        content_sha256=content_hash.hexdigest(),
+        status=DocumentStatus.PENDING,
     )
     db.add(doc)
     db.flush()

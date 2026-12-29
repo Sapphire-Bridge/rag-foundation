@@ -37,6 +37,7 @@ def list_documents_for_store(
             display_name=d.display_name,
             status=d.status,
             size_bytes=d.size_bytes,
+            content_sha256=d.content_sha256,
             created_at=d.created_at,
             gcs_uri=getattr(d, "gcs_uri", None),
         )

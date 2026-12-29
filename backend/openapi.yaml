@@ -1330,6 +1330,13 @@ components:
         size_bytes:
           type: integer
           title: Size Bytes
+        content_sha256:
+          anyOf:
+          - type: string
+            maxLength: 64
+          - type: 'null'
+          title: Content Sha256
+          description: SHA-256 of the uploaded bytes; null for older documents
         created_at:
           type: string
           format: date-time

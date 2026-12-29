@@ -15,7 +15,7 @@ Domain Model & Persistence
 - SoftDeleteMixin adds deleted_at/deleted_by with soft_delete/restore methods (used by Store and Document).
 - User: email unique, hashed_password default "", flags (is_active/email_verified/is_admin), admin_notes, created_at; relations to stores, query_logs, budget (1:1), admin_logs.
 - Store: user-owned container with display_name and unique fs_name, deleted_by, created_at; soft-deletable; relations to user/documents/query_logs/deleted_by_user.
-- Document: store_id, filename, optional display_name, size_bytes, status/status_updated_at, op_name, gcs_uri (512 chars), deleted_by, created_at; soft-deletable.
+- Document: store_id, filename, optional display_name, size_bytes, content_sha256 (hash of the received bytes, NULL for documents uploaded before migration 0017), status/status_updated_at, op_name, gcs_uri (512 chars), deleted_by, created_at; soft-deletable.
 - QueryLog: prompt/completion tokens, cost_usd Numeric(10,6), model, project_id, tags JSON, created_at; links to user/store.
 - Budget: per-user monthly_limit_usd Numeric(10,2) with created_at.
 - AdminAuditLog: admin_user_id optional, action, target_type/id, metadata_json, created_at.
@@ -31,7 +31,7 @@ Config & Security
 
 Schemas & Validation
 - StoreCreate.display_name sanitized with html.escape, forbids script/iframe/javascript:/on* handlers/eval, strips non-printables, enforces non-empty 1–100 chars.
-- DTOs: StoreOut; DocumentOut (includes optional gcs_uri); UploadResponse (op_id/document_id/estimated tokens+cost); OpStatus.
+- DTOs: StoreOut; DocumentOut (includes optional gcs_uri and content_sha256); UploadResponse (op_id/document_id/estimated tokens+cost); OpStatus.
 - QueryRequest schema supports storeIds/question/metadataFilter/model/sessionId, but /api/chat uses route-local ChatRequest (messages, tags, metadata_filter dict, assistant UI aliases).
 - Auth DTOs: Register/Login/Dev token; RegisterIn.password length 6–72. CostsSummary aggregates tokens/costs/budgets. Admin DTOs (AdminUserOut/RoleUpdate, BudgetUpdate 0–99,999,999.99, AdminAuditEntry).
 - AppSettings defaults for branding/theme/welcome prompts; AppSettingsUpdate validates allowed icons/themes, hex colors, length caps (favicon 200k, others 255).

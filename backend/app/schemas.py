@@ -45,6 +45,9 @@ class DocumentOut(BaseModel):
     display_name: Optional[str] = Field(default=None, max_length=255)
     status: DocumentStatus
     size_bytes: int
+    content_sha256: Optional[str] = Field(
+        default=None, max_length=64, description="SHA-256 of the uploaded bytes; null for older documents"
+    )
     created_at: datetime.datetime
     gcs_uri: Optional[str] = Field(default=None, max_length=512)
 
