@@ -24,7 +24,7 @@ from app.services.gemini_rag import (
     _extract_uploaded_file_id,
     get_rag_client,
 )
-from app.genai import redact_llm_error
+from app.genai import errors, redact_llm_error
 from app.telemetry import log_json
 
 logger = logging.getLogger(__name__)
@@ -103,6 +103,16 @@ def _log_index_cost(store: Store, document: Document, session_factory: SessionFa
         db.close()
 
 
+class IndexingFailed(RuntimeError):
+    """The provider itself reported that the operation failed."""
+
+
+def _was_rejected(exc: Exception) -> bool:
+    """Whether the provider refused an upload. After a timeout or server error it may have accepted it."""
+    code = getattr(exc, "code", None)
+    return isinstance(exc, errors.APIError) and isinstance(code, int) and 400 <= code < 500 and code != 408
+
+
 def _wait_for_operation_completion(rag: Any, op_name: str) -> None:
     """
     Poll the Gemini LRO until DONE or ERROR, with jitter and a hard timeout.
@@ -130,7 +140,7 @@ def _wait_for_operation_completion(rag: Any, op_name: str) -> None:
             continue
 
         if stat.get("error"):
-            raise RuntimeError(stat.get("error") or "Gemini ingestion failed")
+            raise IndexingFailed(stat.get("error") or "Gemini ingestion failed")
         if stat.get("done"):
             return
 
@@ -208,6 +218,9 @@ def run_ingestion_sync(
             return
 
         document.last_error = None
+        # An earlier upload with an open outcome stays open if this one fails for certain.
+        unsettled_before = document.indexing_unsettled
+        document.indexing_unsettled = True
         document.set_status(DocumentStatus.RUNNING)
         db.commit()
 
@@ -222,7 +235,14 @@ def run_ingestion_sync(
 
         upload_result: UploadResult | None = None
         if not document.op_name:
-            upload_result = _upload_file_with_retry(rag, store, local_path, document.display_name or document.filename)
+            try:
+                upload_result = _upload_file_with_retry(
+                    rag, store, local_path, document.display_name or document.filename
+                )
+            except Exception as exc:
+                if _was_rejected(exc):
+                    document.indexing_unsettled = unsettled_before
+                raise
             op_name = upload_result.operation_name
             if op_name and len(op_name) > 255:
                 logger.warning("Op name too long; truncating", extra={"document_id": document.id})
@@ -291,9 +311,12 @@ def run_ingestion_sync(
                 **redact_llm_error(exc),
             )
             document.last_error = _sanitize_error(exc)
+            if isinstance(exc, IndexingFailed):
+                document.indexing_unsettled = unsettled_before
             document.set_status(DocumentStatus.ERROR)
         else:
             document.last_error = None
+            document.indexing_unsettled = False
             document.set_status(DocumentStatus.DONE)
         db.commit()
 

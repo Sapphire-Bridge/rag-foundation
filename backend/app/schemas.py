@@ -48,6 +48,11 @@ class DocumentOut(BaseModel):
     content_sha256: Optional[str] = Field(
         default=None, max_length=64, description="SHA-256 of the uploaded bytes; null for older documents"
     )
+    indexing_unsettled: bool = Field(
+        default=False,
+        description="True while it is not certain whether the provider indexed the upload. With status ERROR, "
+        "the document may still be found in answers",
+    )
     created_at: datetime.datetime
     gcs_uri: Optional[str] = Field(default=None, max_length=512)
 

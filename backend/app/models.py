@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, JSON, Numeric, String, Text, event
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, JSON, Numeric, String, Text, event, text
 from sqlalchemy.orm import relationship, Mapped, mapped_column
 from sqlalchemy.sql import func
 from decimal import Decimal
@@ -94,6 +94,12 @@ class Document(SoftDeleteMixin, Base):
         DateTime(timezone=True),
         nullable=False,
         server_default=func.now(),
+    )
+    # True from the start of an upload until it is certain whether the provider indexed it.
+    # Together with ERROR it means: failed here, but maybe in the index. Only the worker sets it,
+    # because a status request can see the end of an operation that the worker then gives up on.
+    indexing_unsettled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
     )
     op_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     gcs_uri: Mapped[str | None] = mapped_column(String(512), nullable=True)

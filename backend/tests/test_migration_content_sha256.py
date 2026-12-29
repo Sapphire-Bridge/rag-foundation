@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Migration 0017 on a database that already holds documents."""
+"""Migrations 0017 and 0018 on a database that already holds documents."""
 
 from __future__ import annotations
 
@@ -44,3 +44,24 @@ def test_upgrade_keeps_documents_and_downgrade_removes_only_the_column(monkeypat
 
         assert columns(connection) == ["id", "filename"]
         assert list(connection.execute(sa.text("select * from documents"))) == [(1, "old.md")]
+
+
+def test_old_failures_count_as_unsettled(monkeypatch):
+    """Nobody recorded whether the provider indexed them. Indexed documents are settled."""
+    migration = _load("0018_document_indexing_unsettled")
+    assert migration.down_revision == _load("0017_document_content_sha256").revision
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as connection:
+        connection.execute(sa.text("create table documents (id integer primary key, status text)"))
+        connection.execute(sa.text("insert into documents values (1, 'DONE'), (2, 'ERROR'), (3, 'RUNNING')"))
+        monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
+
+        migration.upgrade()
+        connection.execute(sa.text("insert into documents (id, status) values (4, 'PENDING')"))
+
+        rows = connection.execute(sa.text("select id, indexing_unsettled from documents order by id"))
+        assert [(number, bool(value)) for number, value in rows] == [(1, False), (2, True), (3, True), (4, False)]
+
+        migration.downgrade()
+
+        assert [c["name"] for c in sa.inspect(connection).get_columns("documents")] == ["id", "status"]

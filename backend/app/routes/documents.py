@@ -4,7 +4,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from ..auth import get_current_user, require_admin
 from ..db import get_db
-from ..models import Document, User
+from ..models import Document, DocumentStatus, User
 from ..schemas import DocumentOut
 from ..security.tenant import require_document_owned_by_user, require_store_owned_by_user
 from ..services.cleanup import enqueue_document_cleanup
@@ -38,6 +38,7 @@ def list_documents_for_store(
             status=d.status,
             size_bytes=d.size_bytes,
             content_sha256=d.content_sha256,
+            indexing_unsettled=d.indexing_unsettled and d.status != DocumentStatus.DONE,
             created_at=d.created_at,
             gcs_uri=getattr(d, "gcs_uri", None),
         )

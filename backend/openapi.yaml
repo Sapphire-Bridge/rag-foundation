@@ -1337,6 +1337,12 @@ components:
           - type: 'null'
           title: Content Sha256
           description: SHA-256 of the uploaded bytes; null for older documents
+        indexing_unsettled:
+          type: boolean
+          title: Indexing Unsettled
+          description: True while it is not certain whether the provider indexed the
+            upload. With status ERROR, the document may still be found in answers
+          default: false
         created_at:
           type: string
           format: date-time
