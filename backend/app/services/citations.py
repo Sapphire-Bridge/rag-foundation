@@ -134,7 +134,7 @@ def public_source(
         title = _public_title(citation.get("title"), {}, ())
         return {"title": title, "snippet": citation.get("snippet"), "sourceType": "web"}
     store = citation.get("store")
-    if store and stores and store not in stores:
+    if store and stores is not None and store not in stores:
         return None
     reference = _public_reference(citation.get("uri"), known_names)
     return {

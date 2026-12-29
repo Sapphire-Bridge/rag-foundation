@@ -24,7 +24,7 @@ Before the first question, the runner checks every store the questions use. It m
 
 - Missing files are uploaded, for example after a database reset or with another user.
 - A changed file, an additional or duplicate document, a document that is not indexed, or a document of unknown content ends the run as invalid. The runner never deletes anything: remove the document in the app, or use a new `display_name`. Documents uploaded before the backend stored checksums (migration 0017) have none, so their content is unknown.
-- After the last question the stores are checked again. If a document was added, replaced or removed in the meantime, the run is invalid and its metrics are only under `diagnostics`.
+- After the last question the stores are checked again. If a document was added, replaced or removed in the meantime, the run is invalid (one that was added and removed again between the two checks is not noticed) and its metrics are only under `diagnostics`.
 - Several questions may reach the same store by name and by ID. Their paths are put together before anything is uploaded; two different paths for one store are an error.
 - `--skip-upload` uploads nothing, but the same check applies.
 - Without `docs_path`, or with an empty one, nothing proves what a store contains. The questions still run, but only for diagnosis: `status` is `unverified`, `valid` is `false`, and the metrics are under `diagnostics`. Do not use them for comparisons. One such store is enough to make the whole run unverified; `content_verified` in each row shows which questions are affected.

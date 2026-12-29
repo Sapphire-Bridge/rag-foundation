@@ -126,16 +126,17 @@ def test_citation_frame_names_only_queried_stores(citation, stores, expected):
     assert "foreign" not in json.dumps(payload)
 
 
-def test_source_from_another_store_is_left_out():
+@pytest.mark.parametrize("stores", [{"fileSearchStores/a": 1}, {}])
+def test_source_from_another_store_is_left_out(stores):
     citations = [
         {"index": 0, "title": "secret", "uri": "other/foreign.md", "snippet": "secret", "store": "fileSearchStores/x"},
         {"index": 1, "title": "policy", "uri": "policy.md", "snippet": "own", "store": "fileSearchStores/a"},
     ]
     rag = SimpleNamespace(extract_citations_from_response=lambda _resp: citations)
 
-    frames = list(chat_routes._citation_frames(rag, object(), {"fileSearchStores/a": 1}))
+    frames = list(chat_routes._citation_frames(rag, object(), stores))
 
-    assert [_payload(f)["sourceId"] for f in frames] == ["cit-1"]
+    assert [_payload(f)["sourceId"] for f in frames] == (["cit-1"] if stores else [])
     assert "secret" not in "".join(frames)
 
 

@@ -40,6 +40,14 @@ _FURTHER_STATEMENT_RE = re.compile(
     r"(answers?|address(es)?|specif(y|ies)|indicates?|mentions?|states?|covers?|describes?|explains?|question|topic|info|information|details?|data)\b|$))\b",
     re.IGNORECASE,
 )
+# Before "no information": "there is", "I have", "the documents contain", but not "AWS hosts it with".
+_LEADS_TO_NO_RE = re.compile(
+    r"\b(there's|is|are|was|were|has|have|had|contains?|provides?|gives?|includes?|offers?|finds?|found|see)$",
+    re.IGNORECASE,
+)
+_STATEMENT_BEFORE_RE = re.compile(
+    r"\b(which|where|who|states?|says?|names?|mentions?|shows?|indicates?|confirms?)\b", re.IGNORECASE
+)
 _SORRY_RE = re.compile(r"^((i'm|i am|we are|we're) )?(very |so )?sorry( about that)?$|^unfortunately$", re.IGNORECASE)
 _NEXT_STEP_RE = re.compile(
     r"^(please |feel free to |you (may|could|can|should) )(contact|consult|ask|check|provide|share|upload|refer to"
@@ -122,9 +130,16 @@ def classify_refusal(text: str) -> str:
         clause = (clause or "").strip(" ,.\"'*_-")
         if not clause:
             continue
-        if _REFUSAL_RE.search(clause):
+        if refusal := _REFUSAL_RE.search(clause):
             refused = True
-            doubtful = doubtful or bool(_HEDGE_RE.search(clause) or _FURTHER_STATEMENT_RE.search(clause))
+            before = clause[: refusal.start()].strip()
+            leads_to_no = not before or bool(_LEADS_TO_NO_RE.search(before))
+            doubtful = (
+                doubtful
+                or bool(_HEDGE_RE.search(clause) or _FURTHER_STATEMENT_RE.search(clause))
+                or bool(_STATEMENT_BEFORE_RE.search(before))
+                or (refusal.group().lower().startswith("no ") and not leads_to_no)
+            )
         elif _NEXT_STEP_RE.search(clause):
             doubtful = doubtful or bool(_FURTHER_STATEMENT_RE.search(clause))
         elif not (_SORRY_RE.search(clause) or _FRAGMENT_RE.search(clause)):
