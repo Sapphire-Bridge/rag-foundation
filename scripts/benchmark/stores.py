@@ -38,6 +38,7 @@ class PreparedStore:
     docs_path: str
     content_verified: bool
     documents: list[tuple[Any, ...]] = field(default_factory=list)  # the checked state of the store
+    files: Mapping[str, _LocalFile] = field(default_factory=dict)  # the checked state of docs_path
 
 
 def _local_files(docs_path: Path) -> dict[str, _LocalFile]:
@@ -56,7 +57,10 @@ def _local_files(docs_path: Path) -> dict[str, _LocalFile]:
         name = unicodedata.normalize("NFC", relative.as_posix())
         if name in files:
             raise InvalidRun([run_error("duplicate_name", f"Two files are both named {name}", document=name)])
-        files[name] = _LocalFile(path, hashlib.sha256(path.read_bytes()).hexdigest())
+        try:
+            files[name] = _LocalFile(path, hashlib.sha256(path.read_bytes()).hexdigest())
+        except OSError as exc:
+            raise InvalidRun([run_error("docs_path_unreadable", f"Cannot read {path}: {exc}", document=name)]) from exc
     if not files:
         raise InvalidRun([run_error("docs_path_empty", f"No documents found under {docs_path}")])
     return files
@@ -93,8 +97,24 @@ def _check_documents(
 
 
 def _indexed_documents(client: Any, store_id: int) -> list[dict[str, Any]]:
-    """Live documents of the store. A failed upload is not in the index, so ERROR rows do not count."""
-    return [d for d in client.list_documents(store_id) if d.get("status") != "ERROR"]
+    """
+    Documents that are or may be in the index.
+
+    A failed upload is left out only if the backend says that its outcome is certain. After a
+    timeout, for example, the provider may still have indexed it.
+    """
+    return [
+        d
+        for d in client.list_documents(store_id)
+        if d.get("status") != "ERROR" or d.get("indexing_unsettled") is not False
+    ]
+
+
+def _unsettled(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Errors for failed uploads that may be in the index. Deleting them here would only hide them."""
+    names = [d.get("display_name") or d.get("filename") for d in documents if d.get("status") == "ERROR"]
+    message = "failed, but the provider may still have indexed it. Use a new store"
+    return [run_error("unsettled_document", f"The upload of {n} {message}", document=n) for n in names]
 
 
 def _state(documents: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
@@ -130,7 +150,10 @@ def prepare_store(
     `docs_path`, only the live document list is known and the content counts as not verified.
     """
     documents = _indexed_documents(client, store_id)
-    if docs_path is None:
+    files: dict[str, _LocalFile] = {}
+    if errors := _unsettled(documents):
+        pass
+    elif docs_path is None:
         errors = [
             run_error("document_not_ready", f"{d.get('filename')} is not indexed (status {d.get('status')})")
             for d in documents
@@ -159,7 +182,19 @@ def prepare_store(
         for d in documents
     ]
     path = "" if docs_path is None else docs_path.as_posix()
-    return PreparedStore(store_id, name, inventory, path, docs_path is not None, _state(documents))
+    return PreparedStore(store_id, name, inventory, path, docs_path is not None, _state(documents), files)
+
+
+def check_files_unchanged(store: PreparedStore) -> None:
+    """
+    Raise InvalidRun if the files under docs_path are no longer those the store was compared with.
+
+    Files are read one after the other, so the first reading can mix two versions of the
+    folder. If a second one gives the same result, all files existed together in between.
+    """
+    if store.content_verified and _local_files(Path(store.docs_path)) != store.files:
+        message = f"The files under {store.docs_path} changed while store {store.name} was prepared"
+        raise InvalidRun([run_error("docs_path_changed", message, store=store.name)])
 
 
 def check_unchanged(client: Any, store: PreparedStore) -> list[dict[str, Any]]:

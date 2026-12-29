@@ -24,7 +24,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, AsyncIterable, AsyncIterator, Coroutine, Optional, TypeVar
+from typing import Any, AsyncIterable, AsyncIterator, Coroutine, NoReturn, Optional, TypeVar
 
 import httpx
 
@@ -38,9 +38,10 @@ from .metrics import (
     resolve_gold_document,
     score_citations,
 )
-from .stores import InvalidRun, PreparedStore, check_unchanged, prepare_store, run_error
+from .stores import InvalidRun, PreparedStore, check_files_unchanged, check_unchanged, prepare_store, run_error
 
 DEFAULT_BASE_URL = "http://localhost:8000/api"
+DEFAULT_BENCH = "sample"
 DEFAULT_TIMEOUT_S = 60.0
 DEFAULT_RETRY_BUDGET_S = 150.0  # two waits of a full rate-limit window
 MAX_ATTEMPTS = 3
@@ -105,6 +106,12 @@ class BenchmarkDef:
         side_paths = data.get("docs_path_per_store") or {}
         if not isinstance(side_paths, dict):
             raise InvalidRun([run_error("invalid_config", "docs_path_per_store must map store names to paths")])
+        if len({str(key) for key in side_paths}) < len(side_paths):  # YAML tells 1 from "1"
+            raise InvalidRun([run_error("invalid_config", "docs_path_per_store names a store twice")])
+        max_questions = data.get("max_questions")
+        if max_questions is not None and not isinstance(max_questions, int):
+            message = f"max_questions must be a whole number, not {max_questions!r}"
+            raise InvalidRun([run_error("invalid_config", message)])
         display = data.get("display_name") or data.get("store") or name
         return cls(
             name=name,
@@ -113,9 +120,9 @@ class BenchmarkDef:
             skip_upload=bool(data.get("skip_upload", False)),
             questions_path=Path(data["questions"]),
             docs_path=_docs_path(data.get("docs_path"), "docs_path"),
-            docs_path_per_store={k: _docs_path(v, f"docs_path_per_store.{k}") for k, v in side_paths.items()},
+            docs_path_per_store={str(k): _docs_path(v, f"docs_path_per_store.{k}") for k, v in side_paths.items()},
             concurrency=int(data.get("concurrency", 3)),
-            max_questions=data.get("max_questions"),
+            max_questions=max_questions,
             model=data.get("model"),
             description=data.get("description"),
             ignored_options=[key for key in IGNORED_OPTIONS if key in data],
@@ -202,7 +209,9 @@ def _is_valid_event(payload: Any) -> bool:
     if payload["type"] == "text-delta":
         return isinstance(payload.get("delta"), str)
     if payload["type"] == "source-document":
-        return not any(isinstance(payload.get(key), (dict, list)) for key in CITATION_FIELDS)
+        return isinstance(payload.get("shortened", []), list) and not any(
+            isinstance(payload.get(key), (dict, list)) for key in CITATION_FIELDS
+        )
     return True
 
 
@@ -237,7 +246,7 @@ async def _read_chat_stream(lines: AsyncIterable[str], answer: ChatAnswer) -> No
         if ptype == "text-delta":
             answer.text += payload["delta"]
         elif ptype == "source-document":
-            answer.citations.append({key: payload[key] for key in CITATION_FIELDS if key in payload})
+            answer.citations.append({key: payload[key] for key in (*CITATION_FIELDS, "shortened") if key in payload})
         elif ptype == "finish":
             if payload.get("finishReason") != "stop":
                 answer.status = f"finish_{payload.get('finishReason')}"
@@ -321,9 +330,12 @@ class ApiClient:
     def list_documents(self, store_id: int) -> list[dict[str, Any]]:
         return self._request("GET", f"/documents/store/{store_id}")
 
+    def list_stores(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/stores")
+
     def find_store(self, display_name: str, store_id: Optional[int] = None, create: bool = True) -> dict[str, Any]:
         """Return the store row, which is created if there is none and `create` allows it."""
-        for row in self._request("GET", "/stores"):
+        for row in self.list_stores():
             if row["id"] == store_id if store_id else row.get("display_name") == display_name:
                 return row
         if store_id or not create:
@@ -499,6 +511,39 @@ def _load_questions(path: Path, limit: Optional[int]) -> list[dict[str, Any]]:
     return questions
 
 
+def _paths_per_store(
+    client: ApiClient, bench: BenchmarkDef, store_ids: dict[Any, int]
+) -> tuple[dict[int, list[Path]], list[dict[str, Any]]]:
+    """
+    Every path the configuration gives for each used store, whatever name it uses there.
+
+    A name in `docs_path_per_store` means the store of the questions that use it. Without
+    such a question it can still mean a used store: by its display name or its ID.
+    """
+    targets: dict[str, set[int]] = {}
+    for key, store_id in store_ids.items():
+        targets.setdefault(bench.display_name if key is None else str(key), set()).add(store_id)
+    paths: dict[int, list[Path]] = {store_id: [] for store_id in store_ids.values()}
+    main_ids = {store_id for key, store_id in store_ids.items() if key in (None, bench.display_name)}
+    configured = [(main_ids, bench.docs_path)]
+    if any(name not in targets for name, path in bench.docs_path_per_store.items() if path):
+        rows = client.list_stores()
+        for name in bench.docs_path_per_store:
+            found = [r for r in rows if r.get("display_name") == name] or [r for r in rows if str(r["id"]) == name]
+            targets.setdefault(name, {int(r["id"]) for r in found})
+    configured += [(targets.get(name, set()), path) for name, path in bench.docs_path_per_store.items()]
+    errors = []
+    for ids, path in configured:
+        used = ids & paths.keys()
+        if path is None or not used:
+            continue
+        if not path.is_dir():  # before resolving: "docs/missing/.." is not the same as "docs"
+            errors.append(run_error("docs_path_missing", f"docs_path {path} is not a directory"))
+        for store_id in used:
+            paths[store_id].append(path)
+    return paths, errors
+
+
 def _prepare_stores(
     client: ApiClient, bench: BenchmarkDef, questions: list[dict[str, Any]], upload: bool, max_upload_mb: int
 ) -> dict[Any, PreparedStore]:
@@ -512,34 +557,33 @@ def _prepare_stores(
     keys = list(dict.fromkeys(q.get("store") or None for q in questions))
     store_ids: dict[Any, int] = {}
     names: dict[int, str] = {}
-    docs_paths: dict[int, dict[Path, Path]] = {}  # per store: absolute path -> path as configured
     errors: list[dict[str, Any]] = []
     for key in keys:
         try:
             if key is None or key == bench.display_name:
-                docs_path = bench.docs_path
                 store = client.find_store(bench.display_name, bench.store_id, create=upload)
             else:
-                docs_path = bench.docs_path_per_store.get(str(key))
                 store = client.find_store(str(key), key if isinstance(key, int) else None, create=upload)
         except InvalidRun as exc:
             errors += exc.errors
             continue
         store_id = store_ids[key] = int(store["id"])
         names[store_id] = str(store.get("display_name") or key or bench.display_name)
-        paths = docs_paths.setdefault(store_id, {})
-        if docs_path is not None:
-            paths.setdefault(docs_path.resolve(), docs_path)
+    if errors:
+        raise InvalidRun(errors)
+    docs_paths, errors = _paths_per_store(client, bench, store_ids)
+    if errors:
+        raise InvalidRun(errors)
     for store_id, paths in docs_paths.items():
-        if len(paths) > 1:
-            listed = ", ".join(sorted(str(path) for path in paths.values()))
+        if len({path.resolve() for path in paths}) > 1:
+            listed = ", ".join(sorted({str(path) for path in paths}))
             message = f"Store {names[store_id]} is used with different docs_path values: {listed}"
             errors.append(run_error("conflicting_docs_path", message, store=names[store_id]))
     if errors:
         raise InvalidRun(errors)
     prepared: dict[int, PreparedStore] = {}
     for store_id, paths in docs_paths.items():
-        docs_path = next(iter(paths.values()), None)
+        docs_path = paths[0] if paths else None
         try:
             prepared[store_id] = prepare_store(
                 client, store_id, names[store_id], docs_path, upload=upload, max_upload_mb=max_upload_mb
@@ -548,6 +592,8 @@ def _prepare_stores(
             errors += exc.errors
     if errors:
         raise InvalidRun(errors)
+    for ready in prepared.values():  # as late as possible: preparing another store can take minutes
+        check_files_unchanged(ready)
     return {key: prepared[store_id] for key, store_id in store_ids.items()}
 
 
@@ -669,7 +715,7 @@ def run_benchmark(
         gold_ids = [_resolve_gold(q, stores[q.get("store") or None]) for q in questions]
     except InvalidRun as exc:
         return output.write_invalid(exc.errors)
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:  # ValueError: a reply that is no JSON
         return output.write_invalid([run_error("backend_error", f"{type(exc).__name__}: {exc}")])
 
     def run_one(question: dict[str, Any], gold: set[int]) -> dict[str, Any]:
@@ -744,9 +790,45 @@ def run_benchmark(
     return summary
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Run RAG benchmarks against the local API.")
-    p.add_argument("--bench", default="sample", help="Benchmark key from benchmarks.yml")
+class _UsageError(Exception):
+    pass
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    """Raises instead of ending the process, so that main() can still invalidate old results."""
+
+    def error(self, message: str) -> NoReturn:
+        raise _UsageError(message)
+
+
+def _default_out_dir(bench: str) -> Path:
+    return Path("artifacts/benchmarks") / bench
+
+
+def _intended_output(argv: list[str]) -> Optional[tuple[Path, str]]:
+    """
+    Output folder and benchmark of a command line that is wrong elsewhere. None if that is not certain.
+
+    Abbreviations count as in the real parser. An option without its value is not certain.
+    """
+    out = _ArgumentParser(add_help=False)
+    out.add_argument("--out-dir", nargs="?", default="")
+    names = _ArgumentParser(add_help=False)
+    names.add_argument("--bench", nargs="?", default=DEFAULT_BENCH)
+    names.add_argument("--base-url", nargs="?")  # makes "--b" ambiguous here, too
+    try:
+        bench = names.parse_known_args(argv)[0].bench
+    except _UsageError:
+        bench = None
+    out_dir = out.parse_known_args(argv)[0].out_dir
+    if out_dir:
+        return Path(out_dir), bench or "unknown"
+    return (_default_out_dir(bench), bench) if bench and out_dir is not None else None
+
+
+def _parser() -> _ArgumentParser:
+    p = _ArgumentParser(description="Run RAG benchmarks against the local API.")
+    p.add_argument("--bench", default=DEFAULT_BENCH, help="Benchmark key from benchmarks.yml")
     p.add_argument("--config", default="scripts/benchmark/benchmarks.yml")
     p.add_argument("--base-url", default=DEFAULT_BASE_URL)
     p.add_argument("--email", help="Email for auth; uses /auth/token unless --password is set")
@@ -769,7 +851,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--skip-upload", action="store_true", help="Upload nothing; the store is still checked")
     p.add_argument("--max-upload-mb", type=int, default=25, help="Max upload size per file (MB)")
     p.add_argument("--model", help="Model for all questions, before per-question and config models")
-    return p.parse_args()
+    return p
 
 
 def _start(args: argparse.Namespace) -> tuple[BenchmarkDef, ApiClient]:
@@ -779,7 +861,7 @@ def _start(args: argparse.Namespace) -> tuple[BenchmarkDef, ApiClient]:
         raise InvalidRun([run_error("invalid_config", f"Benchmark {args.bench} not found in {args.config}")])
     try:
         bench = BenchmarkDef.from_dict(args.bench, config[args.bench])
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise InvalidRun([run_error("invalid_config", f"Benchmark {args.bench}: {exc}")]) from exc
     if not args.token and not args.email:
         message = "Provide --token or --email (with optional --password)"
@@ -794,8 +876,18 @@ def _start(args: argparse.Namespace) -> tuple[BenchmarkDef, ApiClient]:
 
 
 def main() -> int:
-    args = parse_args()
-    out_dir = Path(args.out_dir) if args.out_dir else Path("artifacts/benchmarks") / args.bench
+    argv, parser = sys.argv[1:], _parser()
+    try:
+        args = parser.parse_args(argv)
+    except _UsageError as exc:
+        parser.print_usage(sys.stderr)
+        print(f"{parser.prog}: error: {exc}", file=sys.stderr)
+        if intended := _intended_output(argv):
+            # Without the details: they can quote a password or token from the command line.
+            message = "The command line is not valid; the reason was printed when the run was started"
+            RunOutput(*intended).write_invalid([run_error("invalid_arguments", message)])
+        return 2
+    out_dir = Path(args.out_dir) if args.out_dir else _default_out_dir(args.bench)
     output = RunOutput(out_dir, args.bench)  # first, so that old results never outlive a failed start
     try:
         bench, client = _start(args)

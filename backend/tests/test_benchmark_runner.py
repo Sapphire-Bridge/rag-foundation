@@ -110,12 +110,18 @@ TWO = ("alpha/policy.md", "beta/policy.md")
         ({"doc_id": 1, "title": "other.markdown"}, None, "contradictory"),
         ({"doc_id": 1, "title": "policy.md.bak"}, None, "contradictory"),
         ({"doc_id": 1, "title": "gamma/policy"}, None, "contradictory"),
+        ({"doc_id": 1, "title": "BETA/policy.md/"}, None, "contradictory"),
         ({"doc_id": 1, "title": "Section A.B"}, 1, "resolved"),
         ({"doc_id": 1, "title": "Pros/cons"}, 1, "resolved"),
         ({"doc_id": 1, "title": "gs://bucket/x.md"}, 1, "resolved"),
         ({"title": "beta/policy"}, 2, "resolved"),
         # Origin.
         ({"doc_id": 2, "sourceType": "web"}, None, "web_source"),
+        # A shortened field fits every document whose path ends with what is left.
+        ({"title": "beta/policy.md", "filename": "policy.md", "shortened": ["uri"]}, None, "shortened_reference"),
+        ({"title": "policy", "uri": "beta/policy.md", "shortened": ["title"]}, None, "shortened_reference"),
+        ({"title": "beta/policy.md", "shortened": ["uri"]}, None, "shortened_reference"),
+        ({"title": "policy", "uri": "beta/policy.md", "shortened": ["uri"]}, 2, "resolved"),
         # Store.
         ({"doc_id": 2, "storeId": 1}, 2, "resolved"),
         ({"doc_id": 2, "storeId": 9}, None, "foreign_store"),
@@ -127,6 +133,15 @@ def test_citation_fields_must_agree_on_one_document(citation, document, reason):
 
     assert (score.documents, score.reasons) == ([document], [reason])
     assert score.hit == (1 if document == 2 else 0)
+
+
+def test_shortened_name_counts_if_only_one_document_ends_with_it():
+    citation = {"title": "policy", "filename": "policy.md", "shortened": ["uri"]}
+    assert _hit([citation], "alpha/policy.md", "alpha/other.md") == 1
+    assert _hit([citation], "alpha/policy.md", "beta/Policy.MD") == 0
+    assert _hit([{**citation, "uri": "policy.md"}], "policy.md", "beta/policy.md") == 0
+    nested = {"title": "policy", "uri": "beta/policy.md", "shortened": ["uri"]}
+    assert _hit([nested], "beta/policy.md", "x/beta/policy.md") == 0
 
 
 def test_names_that_collide_after_normalization_stay_unclear():
@@ -183,6 +198,18 @@ def test_gold_reference_prefers_the_full_path():
         ("Based on the provided documents, I cannot determine the salary.", "refusal"),
         ("I couldn't find any information that answers your question.", "refusal"),
         ("The documents do not mention the salary or the provider.", "refusal"),
+        # An introduction is a refusal only without a statement of its own.
+        ("The salary is not stated. In practice claims handlers earn six figures.", "unclear"),
+        ("I don't know. In fact AWS hosts the claims system.", "unclear"),
+        ("I don't know. In fact, AWS hosts the claims system.", "unclear"),
+        ("I don't know. According to the contract AWS hosts it.", "unclear"),
+        ("The provider is unknown. For claims we use AWS.", "unclear"),
+        ("The provider is unknown, from the documents AWS hosts it.", "unclear"),
+        ("AWS hosts the claims system even if its location is unknown.", "unclear"),
+        ("In the provided documents, the salary is not stated.", "refusal"),
+        ("According to the given context, no information is available.", "refusal"),
+        ("Regarding the salary, the documents do not say anything.", "refusal"),
+        ("In the context you provided, there is no information about the salary.", "refusal"),
         ("", "answer"),
     ],
 )

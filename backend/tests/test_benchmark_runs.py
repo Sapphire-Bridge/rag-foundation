@@ -74,6 +74,28 @@ FOREIGN = "fileSearchStores/foreign"
             SAME_NAME, "alpha/policy.md", {"title": "alpha/policy.md", "uri": "gs://b/beta/policy.md"}, 0, id="gs-other"
         ),
         pytest.param(SAME_NAME, "beta/policy.md", {"title": "policy", "uri": "gs://b/beta/policy.md"}, 1, id="gs-path"),
+        # The provider's folder contradicts the title, but only in another spelling.
+        pytest.param(
+            SAME_NAME, "alpha/policy.md", {"title": "alpha/policy.md", "uri": "gs://b/BETA/policy.md"}, 0, id="gs-case"
+        ),
+        pytest.param(
+            SAME_NAME, "alpha/policy.md", {"title": "alpha/policy.md", "uri": "gs://b/beta/policy"}, 0, id="gs-stem"
+        ),
+        pytest.param(
+            SAME_NAME, "alpha/policy.md", {"title": "gs://b/BETA/policy.md", "uri": "alpha/policy.md"}, 0, id="gs-title"
+        ),
+        pytest.param(
+            SAME_NAME, "alpha/policy.md", {"title": "alpha/policy.md", "uri": "gs://b/files/beta/policy"}, 0, id="files"
+        ),
+        pytest.param(
+            SAME_NAME, "alpha/policy.md", {"title": "alpha/policy.md", "uri": "xyz://b/beta/policy.md"}, 0, id="scheme"
+        ),
+        pytest.param(
+            SAME_NAME, "alpha/policy.md", {"title": "alpha/policy.md", "uri": "gs://b/alpha/policy.md"}, 1, id="gs-same"
+        ),
+        pytest.param(
+            SAME_NAME, "alpha/policy.md", {"title": "alpha/policy.md", "uri": "files/abc123"}, 1, id="provider-id"
+        ),
         pytest.param(["policy.md"], "policy.md", {"title": "wrong.markdown", "uri": "policy.md"}, 0, id="long-ext"),
         pytest.param(["policy.md"], "policy.md", {"title": "Section A.B", "uri": "policy.md"}, 1, id="dotted-heading"),
         pytest.param(["policy.md"], "policy.md", {"uri": "gs://bucket/7/12/policy.md"}, 1, id="no-title"),
@@ -97,6 +119,17 @@ def test_citation_hit_needs_exactly_one_document(tmp_path, files, gold, source, 
 
     assert (bench.rows()[0]["citation_hit"], summary["citation_hit_rate"]) == (hit, hit)
     assert summary["error_rate"] == 0
+
+
+@pytest.mark.parametrize("folder", ["alpha", "beta"])
+def test_failed_name_lookup_never_turns_a_contradiction_into_a_hit(tmp_path, folder):
+    """Without the names the backend can only send "policy.md", and it says that something is missing."""
+    source = {"title": "alpha/policy.md", "uri": f"gs://b/{folder}/policy.md"}
+    backend = FakeBackend(reply=lambda _q, _s: answer("14", source, names=()))
+    bench = Bench(tmp_path, [_question(gold_docs=["alpha/policy.md"])], {name: name for name in SAME_NAME})
+
+    assert bench.run(backend)["citation_resolution_counts"] == {"shortened_reference": 1}
+    assert bench.rows()[0]["citation_hit"] == 0
 
 
 @pytest.mark.parametrize(("extension", "hits"), [("md", 6), ("pdf", 0)])
@@ -243,6 +276,49 @@ def test_file_changed_between_check_and_upload_is_noticed(tmp_path):
     assert backend.chats == []
 
 
+@pytest.mark.parametrize("skip_upload", [True, False])
+def test_mix_of_two_versions_of_the_files_is_no_proof(tmp_path, monkeypatch, skip_upload):
+    """While the files are read they change from (A, C) over (B, C) to (B, D). (A, D) never existed."""
+    bench = Bench(tmp_path, [_question()], {"a.md": "A", "c.md": "C"})
+    backend = FakeBackend(reply=lambda _q, _s: answer("14"))
+    bench.run(backend)
+    backend.chats.clear()
+    backend.documents[1]["content_sha256"] = hashlib.sha256(b"D").hexdigest()
+    read_bytes = Path.read_bytes
+    changes = iter([("a.md", "B"), ("c.md", "D")])
+
+    def read_and_change(path: Path) -> bytes:
+        content = read_bytes(path)
+        for name, text in changes:
+            (bench.docs / name).write_text(text)
+        return content
+
+    monkeypatch.setattr(Path, "read_bytes", read_and_change)
+
+    _assert_invalid(bench, bench.run(backend, force_skip_upload=skip_upload), "docs_path_changed")
+    assert backend.chats == []
+
+
+@pytest.mark.parametrize("change", ["edit", "add", "remove"])
+def test_files_that_change_while_others_are_uploaded_are_no_proof(tmp_path, change):
+    bench = Bench(tmp_path, [_question()], {"a.md": "a"})
+    backend = FakeBackend(reply=lambda _q, _s: answer("14"))
+    bench.run(backend)
+    backend.chats.clear()
+    (bench.docs / "b.md").write_text("b")
+
+    def change_an_indexed_file(_name: str) -> None:
+        if change == "remove":
+            (bench.docs / "a.md").unlink()
+        else:
+            (bench.docs / ("a.md" if change == "edit" else "new.md")).write_text("other")
+
+    backend.on_upload = change_an_indexed_file
+
+    _assert_invalid(bench, bench.run(backend), "docs_path_changed")
+    assert backend.chats == []
+
+
 def _add(backend: FakeBackend) -> None:
     backend.add_document(1, "new.md", content=b"new")
 
@@ -331,6 +407,46 @@ def test_contradicting_paths_for_one_store_are_rejected_in_any_order(tmp_path, o
     bench, backend = _one_store_with_two_names(tmp_path, order, side)
 
     _assert_invalid(bench, bench.run(backend), "conflicting_docs_path")
+    assert backend.uploads == []
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize(
+    ("asked", "side_paths"),
+    [
+        pytest.param(["bench", 1], {"bench": "B", "1": "A"}, id="main-name-and-id"),
+        pytest.param([None, "bench"], {"bench": "B"}, id="main-name-against-docs-path"),
+        pytest.param([None, 1], {1: "B"}, id="numeric-key"),
+        pytest.param([None, None], {"1": "B"}, id="id-that-no-question-uses"),
+        pytest.param([None, None], {"real name": "B"}, id="name-that-no-question-uses"),
+    ],
+)
+def test_every_path_configured_for_a_store_counts(tmp_path, order, asked, side_paths):
+    backend = FakeBackend(reply=lambda _q, _s: answer("14"))
+    real_name = "real name" if "real name" in side_paths else "bench"
+    backend.stores.append({"id": 1, "display_name": real_name, "fs_name": "fileSearchStores/one"})
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "a.md").write_text("other")
+    paths = {"A": str(tmp_path / "docs"), "B": str(other)}
+    options: dict[str, Any] = {"store_id": 1, "docs_path_per_store": {k: paths[v] for k, v in side_paths.items()}}
+    if "A" in side_paths.values():
+        options["docs_path"] = None
+    questions = [_question(n, store=store) for n, store in enumerate(asked, 1)][::order]
+    bench = Bench(tmp_path, questions, {"a.md": "a"}, options)
+
+    _assert_invalid(bench, bench.run(backend), "conflicting_docs_path")
+    assert (backend.uploads, backend.chats) == ([], [])
+
+    bench.options["docs_path_per_store"] = dict.fromkeys(side_paths, paths["A"])
+    assert bench.run(backend)["status"] == "completed", "one path under several names is no conflict"
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_path_that_does_not_exist_is_an_error_in_any_order(tmp_path, order):
+    bench, backend = _one_store_with_two_names(tmp_path, order, tmp_path / "docs" / "missing" / "..")
+
+    _assert_invalid(bench, bench.run(backend), "docs_path_missing")
     assert backend.uploads == []
 
 
@@ -467,6 +583,42 @@ def test_one_failed_document_is_enough_and_can_be_uploaded_again(tmp_path):
     backend.index_status = lambda _name: "DONE"
     assert bench.run(backend)["status"] == "completed"
     assert backend.uploads == ["a.md", "b.md", "sub/c.md", "b.md"]
+
+
+@pytest.mark.parametrize("docs_path", [True, False])
+@pytest.mark.parametrize("name", ["extra.md", "b.md"])
+@pytest.mark.parametrize("unsettled", [True, None])
+def test_failed_upload_that_may_still_be_indexed_invalidates_the_run(tmp_path, docs_path, name, unsettled):
+    """An older backend does not send the field (None). A settled failure is no obstacle."""
+    backend = FakeBackend(reply=lambda _q, _s: answer("14"))
+    bench = Bench(tmp_path, [_question()], THREE_DOCS)
+    bench.run(backend)
+    failed = backend.add_document(1, name, "ERROR", b"x")
+    assert bench.run(backend)["valid"] is True
+
+    if unsettled is None:
+        del failed["indexing_unsettled"]
+    else:
+        failed["indexing_unsettled"] = unsettled
+    if not docs_path:
+        bench.options["docs_path"] = None
+    backend.chats.clear()
+
+    _assert_invalid(bench, bench.run(backend), "unsettled_document")
+    assert (backend.chats, len(backend.uploads)) == ([], 3)
+
+
+def test_upload_that_becomes_unsettled_during_the_questions_invalidates_the_run(tmp_path):
+    backend = FakeBackend()
+
+    def reply(_question: str, _store: int) -> str:
+        backend.add_document(1, "late.md", "ERROR", b"x")["indexing_unsettled"] = True
+        return answer("14")
+
+    backend.reply = reply
+    summary = Bench(tmp_path, [_question()], THREE_DOCS).run(backend)
+
+    assert (summary["valid"], [e["code"] for e in summary["errors"]]) == (False, ["store_changed"])
 
 
 def test_gold_document_must_be_in_the_store(tmp_path):
@@ -852,6 +1004,28 @@ SAMPLE = {"display_name": "bench", "questions": "questions.jsonl"}
         ),
         pytest.param(TOKEN, {"sample": {**SAMPLE, "docs_path_per_store": "x"}}, "invalid_config", id="no-side-map"),
         pytest.param(TOKEN, {"sample": {**SAMPLE, "concurrency": "x"}}, "invalid_config", id="no-number"),
+        pytest.param(TOKEN, "sample: {questions: q.jsonl, concurrency: .inf}", "invalid_config", id="infinite"),
+        pytest.param(TOKEN, {"sample": {**SAMPLE, "max_questions": "many"}}, "invalid_config", id="max-is-a-word"),
+        pytest.param(
+            TOKEN,
+            "sample: {questions: q.jsonl, docs_path_per_store: {1: a, '1': b}}",
+            "invalid_config",
+            id="same-side-key-twice",
+        ),
+        pytest.param((*TOKEN, "--timeout", "1s"), None, "invalid_arguments", id="timeout-with-unit"),
+        pytest.param((*TOKEN, "--limit", "1.5"), None, "invalid_arguments", id="limit-is-no-integer"),
+        pytest.param((*TOKEN, "--timeout"), None, "invalid_arguments", id="missing-value"),
+        pytest.param((*TOKEN, "--skip-uploads"), None, "invalid_arguments", id="unknown-option"),
+        pytest.param(("--m", "x"), None, "invalid_arguments", id="ambiguous-option"),
+        pytest.param(
+            (*TOKEN, "--base-url", "http://127.0.0.1:bad"),
+            {"sample": {**SAMPLE, "questions": str(BENCHMARK_DIR / "datasets" / "sample" / "questions.jsonl")}},
+            "backend_error",
+            id="bad-url",
+        ),
+        pytest.param(
+            ("--email", "a@example.com", "--base-url", "http://127.0.0.1:bad"), None, "auth_failed", id="bad-login-url"
+        ),
         pytest.param(
             TOKEN,
             {"sample": {**SAMPLE, "docs_path_per_store": {"side": None}}},
@@ -862,6 +1036,57 @@ SAMPLE = {"display_name": "bench", "questions": "questions.jsonl"}
 )
 def test_failed_start_replaces_the_old_results(start, arguments, config, code):
     assert [e["code"] for e in start(*arguments, config=config)["errors"]] == [code]
+
+
+def _old_results(folder: Path) -> Path:
+    folder.mkdir(parents=True)
+    (folder / "results.jsonl").write_text("{}\n")
+    (folder / "summary.json").write_text('{"valid": true}')
+    return folder
+
+
+@pytest.mark.parametrize(
+    ("arguments", "folder"),
+    [
+        (["--timeout", "1s", "--out-dir=given"], "given"),
+        (["--limit", "x", "--out", "given"], "given"),
+        (["--limit", "x"], "artifacts/benchmarks/sample"),
+        (["--limit", "x", "--bench", "other"], "artifacts/benchmarks/other"),
+    ],
+)
+def test_wrong_argument_invalidates_the_folder_the_run_would_have_used(
+    tmp_path, monkeypatch, capsys, arguments, folder
+):
+    monkeypatch.chdir(tmp_path)
+    out = _old_results(tmp_path / folder)
+    monkeypatch.setattr(sys, "argv", ["bench", *arguments, "--token", "s3cret", "--tokn", "s3cret"])
+
+    assert runner.main() == 2
+
+    assert sorted(p.name for p in out.iterdir()) == ["summary.json"]
+    summary = (out / "summary.json").read_text()
+    assert (json.loads(summary)["status"], json.loads(summary)["valid"]) == ("invalid", False)
+    assert "s3cret" not in summary
+    assert "usage:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("arguments", "code"),
+    [(["--out-dir", "given", "--help"], 0), (["--limit", "x", "--bench"], 2), (["--limit", "x", "--out-dir"], 2)],
+)
+def test_help_or_an_unknown_folder_changes_no_results(tmp_path, monkeypatch, arguments, code):
+    monkeypatch.chdir(tmp_path)
+    folders = [_old_results(tmp_path / name) for name in ("given", "artifacts/benchmarks/sample")]
+    monkeypatch.setattr(sys, "argv", ["bench", *arguments])
+
+    try:
+        result = runner.main()
+    except SystemExit as exc:
+        result = exc.code
+
+    assert result == code
+    assert all(json.loads((folder / "summary.json").read_text())["valid"] for folder in folders)
+    assert all((folder / "results.jsonl").exists() for folder in folders)
 
 
 @pytest.mark.parametrize("response", [httpx.Response(401), httpx.Response(200, text="x"), httpx.Response(200, json={})])

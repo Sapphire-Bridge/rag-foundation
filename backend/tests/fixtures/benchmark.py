@@ -118,6 +118,7 @@ class FakeBackend:
             "status": status,
             "size_bytes": len(content or b"1"),
             "content_sha256": None if content is None else hashlib.sha256(content).hexdigest(),
+            "indexing_unsettled": False,
             "created_at": f"2026-01-01T00:00:{number:02}+{self.key}",
         }
         self.documents.append(document)

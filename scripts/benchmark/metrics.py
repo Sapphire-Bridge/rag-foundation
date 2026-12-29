@@ -34,7 +34,7 @@ _NUMBER_RE = re.compile(
 )
 # Words that start another statement inside a refusal: "I don't know why AWS hosts it".
 _FURTHER_STATEMENT_RE = re.compile(
-    r"\b(why|because|since|while|whereas|whose|unless|until|except|besides|beyond|apart from|other than|only|just"
+    r"\b(why|because|even (if|though|when)|since|while|whereas|whose|unless|until|except|besides|beyond|apart from|other than|only|just"
     r"|as(?! (to|of|such)\b)"
     r"|that(?! (would |could |can |might |directly |clearly )?"
     r"(answers?|address(es)?|specif(y|ies)|indicates?|mentions?|states?|covers?|describes?|explains?|question|topic|info|information|details?|data)\b|$))\b",
@@ -54,9 +54,17 @@ _NEXT_STEP_RE = re.compile(
     r"|reach out to|let me know|rephrase|clarify|try)\b|^let me know\b",
     re.IGNORECASE,
 )
-# "Based on the documents, ..." or "..., the date": no statement of its own.
+# "Based on the documents, ..." or "..., the date": no statement of its own. The whole
+# clause must fit, because "In practice handlers earn six figures" starts the same way.
+_SOURCE_WORDS = (
+    r"(the|this|that|these|those|your|my|you|have|any|all|of|and|or|provided|given|available|supplied|uploaded|retrieved|attached"
+    r"|above|relevant|current|documents?|documentation|context|texts?|sources?|files?|materials?|excerpts?|passages?"
+    r"|information|contents?|knowledge|base|search|results?|data|store)"
+)
 _FRAGMENT_RE = re.compile(
-    r"^(based on|according to|in|from|within|regarding|concerning|for|about|or|nor)\b(?!.*\b(is|are|was|were|has|have)\b)"
+    rf"^(based on|according to|in|from|within|for|about)( {_SOURCE_WORDS})+$"
+    r"|^in (fact|short|summary|conclusion|general|this case)$"
+    r"|^(regarding|concerning|about|for|or|nor) (the|a|an|any|this|that|your|its|their) [\w'-]+$"
     r"|^(the|a|an|any|its|their) [\w'-]+$",
     re.IGNORECASE,
 )
@@ -179,7 +187,7 @@ class CitationScore(NamedTuple):
 
 def _normalize_path(name: Any) -> str:
     path = unicodedata.normalize("NFC", str(name)).strip().replace("\\", "/")
-    return re.sub(r"^(\./)+", "", path).lower()
+    return re.sub(r"^(\./)+", "", path).rstrip("/").lower()
 
 
 def _split_extension(filename: str) -> tuple[str, str]:
@@ -229,6 +237,29 @@ def resolve_gold_document(reference: Any, inventory: Sequence[StoredDocument], d
     return exact or _matching_documents(reference, inventory)
 
 
+def _is_end_of(reference: Any, name: str) -> bool:
+    """Whether a document name ends with a reference, by whole folders and without regard to case."""
+    ref, path = _normalize_path(reference), _normalize_path(name)
+    end = "/".join(path.split("/")[-len(ref.split("/")) :])
+    return end == ref or (_split_extension(ref)[1] not in _DOCUMENT_EXTENSIONS and _split_extension(end)[0] == ref)
+
+
+def _may_be_another(citation: Mapping[str, Any], document_id: int, inventory: Iterable[StoredDocument]) -> bool:
+    """
+    Whether the backend shortened a field in a way that hides a contradiction.
+
+    It leaves out folders that are internal or unknown to it. What is left of the field then
+    fits every document whose path ends with it. If nothing is left, it could fit any.
+    """
+    for key in citation.get("shortened") or ():
+        rest = citation.get(key) or (citation.get("filename") if key == "uri" else None)
+        if not rest or rest == _PLACEHOLDER_TITLE:
+            return True
+        if any(d.id != document_id and any(_is_end_of(rest, name) for name in d.names) for d in inventory):
+            return True
+    return False
+
+
 def _resolve_citation(
     citation: Mapping[str, Any], inventory: Sequence[StoredDocument], store_id: int
 ) -> tuple[Optional[int], str]:
@@ -259,7 +290,10 @@ def _resolve_citation(
         return None, "no_reference"
     documents = set.intersection(*candidates)
     if len(documents) == 1:
-        return documents.pop(), "resolved"
+        document = documents.pop()
+        if _may_be_another(citation, document, inventory):
+            return None, "shortened_reference"
+        return document, "resolved"
     if documents:
         return None, "ambiguous"
     return None, "contradictory" if any(candidates) else "unknown_document"
