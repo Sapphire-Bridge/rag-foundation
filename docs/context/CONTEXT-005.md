@@ -17,7 +17,7 @@ Behavior & Flow
 Metrics & Scoring
 - EM/F1: `_normalize` lowercases, strips non-alnum, drops articles; compares against gold + aliases. Empty/None gold yields (0,0).
 - Refusal: Regex matches refusal phrases; `refusal_ok` only computed when `unanswerable` or gold empty.
-- Citation hit: `gold_docs` or `supporting_docs[].doc_id` compared (case-insensitive) to citations’ `sourceId`/uri/title/filename; returns 1/0/None (None when no gold docs).
+- Citation hit: `gold_docs` or `supporting_docs[].doc_id` compared (case-insensitive) to every identifying citation field (`doc_id`/`sourceId`/uri/title/filename); a missing folder or extension still matches, a different one does not; returns 1/0/None (None when no gold docs).
 - Aggregates: mean/p95 latency, EM/F1, refusal_rate, citation hit rate (recall_at_citation), error_rate. Per-question rows include status, latency_ms, citations, model.
 
 Data Formats

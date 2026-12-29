@@ -192,14 +192,14 @@ class ApiClient:
             ) as resp:
                 resp.raise_for_status()
                 for raw in resp.iter_lines():
-                    if not raw or raw.startswith(b":"):
+                    if not raw or raw.startswith(":"):
                         continue
-                    if raw == b"data: [DONE]":
+                    if raw == "data: [DONE]":
                         break
-                    if not raw.startswith(b"data:"):
+                    if not raw.startswith("data:"):
                         continue
                     try:
-                        payload = json.loads(raw.split(b": ", 1)[1])
+                        payload = json.loads(raw.split(": ", 1)[1])
                     except Exception:
                         status = "sse_parse_error"
                         continue

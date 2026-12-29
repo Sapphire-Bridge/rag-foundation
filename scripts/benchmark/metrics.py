@@ -1,6 +1,7 @@
 import math
 import re
 import statistics
+from pathlib import PurePosixPath
 from typing import Iterable, Optional, Sequence
 
 ARTICLES = {"a", "an", "the"}
@@ -70,25 +71,39 @@ def extract_gold_doc_ids(rec: dict) -> list[str]:
     return [d["doc_id"] for d in supp if isinstance(d, dict) and d.get("doc_id")]
 
 
+def _same_document(candidate: str, gold: str) -> bool:
+    """
+    Compare two document references, ignoring case.
+
+    The API cites a document by its display name, often without folder or extension,
+    while gold IDs are usually paths. A missing folder or extension therefore still
+    matches; a different one does not.
+    """
+    cand = PurePosixPath(candidate.strip().lower().replace("\\", "/"))
+    ref = PurePosixPath(gold.strip().lower().replace("\\", "/"))
+    if not cand.name or not ref.name:
+        return False
+    if cand == ref:
+        return True
+    if len(cand.parts) > 1 and len(ref.parts) > 1:
+        return False
+    return cand.name == ref.name or cand.name == ref.stem or cand.stem == ref.name
+
+
 def citation_hit(citations: Iterable[dict], gold_doc_ids: Sequence[str]) -> Optional[int]:
     """
     None if no gold_doc_ids; 1 if any citation matches; else 0.
-    Match uses case-insensitive equality against doc_id/sourceId/uri/filename.
+
+    Every identifying field is checked. `sourceId` alone is not enough: the backend
+    sends a positional ID such as "cit-0" there, and the document name in `title`.
     """
     if not gold_doc_ids:
         return None
-    gold_norm = [str(g).lower() for g in gold_doc_ids]
     for c in citations or []:
-        candidate = (
-            c.get("doc_id")
-            or c.get("sourceId")
-            or c.get("uri")
-            or c.get("title")
-            or ""
-        )
-        candidate = str(candidate).lower()
-        if candidate and any(candidate == g for g in gold_norm):
-            return 1
+        for key in ("doc_id", "sourceId", "uri", "title", "filename"):
+            value = c.get(key)
+            if value and any(_same_document(str(value), str(g)) for g in gold_doc_ids):
+                return 1
     return 0
 
 
