@@ -9,9 +9,10 @@ from __future__ import annotations
 import asyncio
 import time
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable, Iterator
+from typing import Any, Awaitable, Callable, Iterator, cast
 
 import pytest
+from fastapi import Request
 
 from app.routes import chat as chat_routes
 
@@ -41,7 +42,7 @@ async def _collect(rag: Any, req: Any = None, keepalive_interval: float | None =
     return [
         event
         async for event in chat_routes._pump_gemini_stream(
-            req or _FakeRequest(),
+            cast(Request, req or _FakeRequest()),
             rag,
             contents=[],
             system=None,
@@ -120,7 +121,7 @@ def test_pump_raises_upstream_error_after_delivered_chunks():
         seen: list[str] = []
         with pytest.raises(TimeoutError, match="upstream"):
             async for _, data in chat_routes._pump_gemini_stream(
-                _FakeRequest(),  # type: ignore[arg-type]
+                cast(Request, _FakeRequest()),
                 _rag(stream),
                 contents=[],
                 system=None,

@@ -20,7 +20,7 @@ This document is the canonical reference for environment variables and operation
 - `METADATA_FILTER_ALLOWED_KEYS` (default empty): Comma-separated or JSON list of metadata keys the chat endpoint will forward when `ALLOW_METADATA_FILTERS=true`.
 - `GEMINI_MOCK_MODE` (default `true`): Returns deterministic mock responses when `ENVIRONMENT` is `development` or `test`. Set to `false` to call the real Gemini API.
 - `STRICT_MODE` (default `true`): When `false`, the security gate logs warnings instead of failing fast. Only disable during local development/testing.
-- `MAX_CONCURRENT_STREAMS` (default `50`): Cap on simultaneous chat streams per process; returns 503 with structured SSE error when exceeded.
+- `MAX_CONCURRENT_STREAMS` (default `50`): Cap on simultaneous chat streams per process; returns 503 with structured SSE error when exceeded. A slot stays taken until the provider thread has ended, which can be later than the client disconnect, because a blocked SDK call cannot be interrupted.
 
 ## Metadata Filters (advanced)
 

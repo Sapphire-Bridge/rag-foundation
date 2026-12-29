@@ -38,6 +38,9 @@ from ..security.tenant import require_stores_owned_by_user
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 _stream_semaphore = asyncio.Semaphore(settings.MAX_CONCURRENT_STREAMS)
+_SLOT_WAIT_S = 2.0
+_PRODUCER_EXIT_GRACE_S = 1.0
+_PUMP_POLL_S = 0.1
 
 ROLE_LABELS = {
     "user": "User",
@@ -465,6 +468,32 @@ def _mark_error(
 _PumpEvent = tuple[str, Any]
 
 
+class _StreamSlot:
+    """
+    One unit of MAX_CONCURRENT_STREAMS.
+
+    A blocked SDK call cannot be interrupted, so its thread may outlive the request.
+    The request and its producer threads therefore share the slot, and it goes back to
+    the semaphore exactly once, when the last of them has ended.
+    """
+
+    def __init__(self, semaphore: asyncio.Semaphore) -> None:
+        self._semaphore = semaphore
+        self._holders = 1
+        self._lock = threading.Lock()
+
+    def retain(self) -> None:
+        with self._lock:
+            self._holders += 1
+
+    def release(self) -> None:
+        with self._lock:
+            self._holders -= 1
+            last = self._holders == 0
+        if last:
+            self._semaphore.release()
+
+
 async def _pump_gemini_stream(
     req: Request,
     rag: Any,
@@ -476,6 +505,7 @@ async def _pump_gemini_stream(
     model: str,
     keepalive_interval: float | None,
     state: _StreamState,
+    slot: _StreamSlot | None = None,
 ) -> AsyncGenerator[_PumpEvent, None]:
     """
     Run one synchronous Gemini stream attempt in a daemon thread.
@@ -484,7 +514,12 @@ async def _pump_gemini_stream(
     stay in the caller so the wire contract remains in one place.
 
     The event loop never waits on the thread directly: the producer wakes it
-    through `data_ready`/`producer_done`, so other requests keep running.
+    through `data_ready`/`producer_done`, so other requests keep running. Both events
+    are awaited directly in this task: on Python 3.11 `asyncio.wait_for` can swallow a
+    cancellation that arrives just as the event fires.
+
+    If a `slot` is given, it stays occupied until the producer thread has ended, even
+    if the request is gone by then.
     """
     loop = asyncio.get_running_loop()
     chunk_queue: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=20)
@@ -506,6 +541,30 @@ async def _pump_gemini_stream(
         except queue.Full:
             pass
         _signal(data_ready)
+
+    producer_holds_slot = slot is not None
+
+    def _release_slot_when_dead() -> None:
+        # Runs in the loop. Usually the pump gets here first; this callback covers a
+        # producer that outlives it.
+        nonlocal producer_holds_slot
+        if slot is None or not producer_holds_slot:
+            return
+        if stream_thread.is_alive():
+            # The thread has finished its work and is only unwinding.
+            loop.call_later(0.001, _release_slot_when_dead)
+        else:
+            producer_holds_slot = False
+            slot.release()
+
+    def _producer_exit() -> None:
+        _signal(producer_done)
+        if slot is None:
+            return
+        try:
+            loop.call_soon_threadsafe(_release_slot_when_dead)
+        except RuntimeError:
+            slot.release()
 
     def run_stream_in_thread() -> None:
         nonlocal producer_error
@@ -532,10 +591,17 @@ async def _pump_gemini_stream(
             producer_error = e
             _put_nowait(("error", e))
         finally:
-            _signal(producer_done)
+            _producer_exit()
 
     stream_thread = threading.Thread(target=run_stream_in_thread, daemon=True)
-    stream_thread.start()
+    if slot is not None:
+        slot.retain()
+    try:
+        stream_thread.start()
+    except RuntimeError:
+        if slot is not None:
+            slot.release()
+        raise
 
     try:
         while True:
@@ -568,8 +634,9 @@ async def _pump_gemini_stream(
                         yield ("keepalive", now)
                 try:
                     # The timeout keeps disconnect and keepalive checks running.
-                    await asyncio.wait_for(data_ready.wait(), timeout=0.1)
-                except asyncio.TimeoutError:
+                    async with asyncio.timeout(_PUMP_POLL_S):
+                        await data_ready.wait()
+                except TimeoutError:
                     pass
                 continue
 
@@ -588,9 +655,16 @@ async def _pump_gemini_stream(
     finally:
         stop_event.set()
         try:
-            await asyncio.wait_for(producer_done.wait(), timeout=1.0)
-        except asyncio.TimeoutError:
-            logging.warning("Stream thread still running after cancel")
+            async with asyncio.timeout(_PRODUCER_EXIT_GRACE_S):
+                await producer_done.wait()
+                while stream_thread.is_alive():  # only unwinding, a matter of microseconds
+                    await asyncio.sleep(0)
+            _release_slot_when_dead()
+        except TimeoutError:
+            pass
+        finally:
+            if not producer_done.is_set():
+                logging.warning("Stream thread still running after cancel; its slot stays occupied")
 
 
 def _estimated_cost_exceeds(
@@ -1007,13 +1081,15 @@ async def chat_stream(
 
         max_retries = settings.GEMINI_STREAM_RETRY_ATTEMPTS
         retry_count = 0
-        sem_acquired = False
+        slot: _StreamSlot | None = None
 
         try:
             try:
-                await asyncio.wait_for(_stream_semaphore.acquire(), timeout=2.0)
-                sem_acquired = True
-            except asyncio.TimeoutError:
+                semaphore = _stream_semaphore
+                async with asyncio.timeout(_SLOT_WAIT_S):
+                    await semaphore.acquire()
+                slot = _StreamSlot(semaphore)
+            except TimeoutError:
                 yield _mark_error(
                     state,
                     "stream_capacity_exceeded",
@@ -1047,6 +1123,7 @@ async def chat_stream(
                             model=model,
                             keepalive_interval=keepalive_interval,
                             state=state,
+                            slot=slot,
                         )
                     ) as pump:
                         async for kind, data in pump:
@@ -1232,8 +1309,8 @@ async def chat_stream(
             yield "data: [DONE]\n\n"
             return
         finally:
-            if sem_acquired:
-                _stream_semaphore.release()
+            if slot is not None:
+                slot.release()
 
     headers = {
         "Content-Type": "text/event-stream; charset=utf-8",
