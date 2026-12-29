@@ -12,7 +12,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 from ..config import settings
 from ..genai import genai, types, errors
 from ..metrics import gemini_calls_total, gemini_latency
-from .citations import named_store
+from .citations import named_stores
 
 logger = logging.getLogger(__name__)
 
@@ -254,15 +254,10 @@ def _cited_store(context: Any) -> Optional[str]:
     if isinstance(document, str) and (match := re.match(r"(fileSearchStores/[^/]+)/documents/", document)):
         names.add(match.group(1))
     title = getattr(context, "title", None)
-    names.update(
-        name
-        for name in (
-            named_store(getattr(context, "uri", None)),
-            # A title is free text. Only one that is nothing but a resource name counts.
-            named_store(title) if isinstance(title, str) and title.strip().startswith("fileSearchStores/") else None,
-        )
-        if name
-    )
+    names |= named_stores(getattr(context, "uri", None))
+    # A title is free text. Only one that is nothing but a resource name counts.
+    if isinstance(title, str) and title.strip().startswith("fileSearchStores/"):
+        names |= named_stores(title)
     if len(names) > 1:
         return "conflicting stores"
     return names.pop() if names else None
@@ -333,7 +328,7 @@ class GeminiRag:
             raise
 
     # -------- Upload & Operations --------
-    @_gemini_retry()
+    # No retry here: the worker repeats uploads, and it must see each attempt that got no answer.
     def upload_file(
         self,
         store_name: str,

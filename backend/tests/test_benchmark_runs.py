@@ -10,11 +10,15 @@ import sys
 import threading
 import unicodedata
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from types import SimpleNamespace
+from typing import Any, AsyncIterator, Callable, Collection, cast
 
 import httpx
 import pytest
+from sqlalchemy.exc import OperationalError
 
+from app.models import Document, Store, User
+from app.routes import chat as chat_routes
 from tests.fixtures.benchmark import (
     BENCHMARK_DIR,
     DONE,
@@ -28,6 +32,7 @@ from tests.fixtures.benchmark import (
 )
 
 runner = load("run_benchmark")
+metrics = load("metrics")
 QUALITY = ("em", "f1", "citation_hit_rate", "refusal_rate")
 
 
@@ -119,6 +124,124 @@ def test_citation_hit_needs_exactly_one_document(tmp_path, files, gold, source, 
 
     assert (bench.rows()[0]["citation_hit"], summary["citation_hit_rate"]) == (hit, hit)
     assert summary["error_rate"] == 0
+
+
+SALARY = "Policies (2026)/HR/salary.md"  # looks like text followed by a location, but is a document
+
+
+@pytest.fixture
+def named_documents(db_session, session_factory) -> Callable[[Collection[str]], Callable[..., Any]]:
+    """The backend's own lookup of document names in a store that holds the given ones."""
+
+    def store(names: Collection[str]) -> Callable[..., Any]:
+        db_session.add(User(id=51, email="names@example.com", hashed_password="", is_active=True))
+        db_session.commit()
+        db_session.add(Store(id=1, user_id=51, display_name="bench", fs_name="fileSearchStores/a-1"))
+        db_session.commit()
+        db_session.add_all(Document(store_id=1, filename="f", display_name=n, size_bytes=1) for n in names)
+        db_session.commit()
+        return lambda candidates: chat_routes._display_names(session_factory, [1], candidates)
+
+    return store
+
+
+def test_title_from_the_uri_does_not_confirm_the_uri(tmp_path, named_documents):
+    """Each verdict on its own: with two opposite errors the total can look right."""
+    files = {SALARY: "42", "memo.md": "14"}
+    folder = SALARY.rsplit("/", 1)[0]
+    sources = {
+        "full+uri": ({"title": f"{folder}/salary.md", "uri": "memo.md"}, "memo.md", 0),
+        "upper+uri": ({"title": f"{folder}/SALARY.md", "uri": "memo.md"}, "memo.md", 0),
+        "stem+uri": ({"title": f"{folder}/salary", "uri": "memo.md"}, "memo.md", 0),
+        "full": ({"title": f"{folder}/salary.md"}, SALARY, 1),
+        "upper": ({"title": f"{folder}/SALARY.md"}, SALARY, 1),
+        "stem": ({"title": f"{folder}/salary"}, SALARY, 1),
+        "memo": ({"title": "memo.md", "uri": "memo.md"}, "memo.md", 1),
+    }
+    find_names = named_documents(files)
+    backend = FakeBackend()
+    backend.reply = lambda name, _s: answer("-", sources[name][0], stores=backend.store_map(), find_names=find_names)
+    questions = [{"id": name, "question": name, "answer": "-", "gold_docs": [s[1]]} for name, s in sources.items()]
+    bench = Bench(tmp_path, questions, files)
+
+    assert bench.run(backend)["valid"] is True
+    assert {row["id"]: row["citation_hit"] for row in bench.rows()} == {name: s[2] for name, s in sources.items()}
+
+
+@pytest.mark.parametrize(
+    ("files", "title", "hit"),
+    [
+        pytest.param([SALARY, "memo.md"], "Policies (2026)/HR/other.md", 0, id="unknown-file"),
+        pytest.param([SALARY, "memo.md"], "Policies (2025)/HR/salary", 0, id="file-in-another-folder"),
+        pytest.param([SALARY, SALARY[:-2] + "pdf", "memo.md"], SALARY[:-3], 0, id="unclear-extension"),
+        pytest.param([SALARY, SALARY.upper(), "memo.md"], SALARY.title(), 0, id="unclear-case"),
+        pytest.param(["foo/a.md", "memo.md"], "foo/a.md?tag=x", 0, id="query"),
+        # Only a description, like "Section A.B".
+        pytest.param([SALARY, "memo.md"], "401(k)/IRA/Roth", 1, id="free-text"),
+        pytest.param([SALARY, "memo.md"], "Note (/srv/a/b)", 1, id="text-with-a-location"),
+    ],
+)
+def test_replaced_title_counts_as_a_contradiction_if_it_may_name_another_file(
+    tmp_path, named_documents, files, title, hit
+):
+    find_names = named_documents(files)
+    source = {"title": title, "uri": "memo.md"}
+    backend = FakeBackend(reply=lambda _q, _s: answer("14", source, find_names=find_names))
+    bench = Bench(tmp_path, [_question(gold_docs=["memo.md"])], {name: name for name in files})
+    if len({name.lower() for name in files}) < len(files):  # the local file system may not tell them apart
+        inventory = [metrics.StoredDocument(n, (name,)) for n, name in enumerate(files)]
+        frame = json.loads(source_frames(source, stores={}, find_names=find_names).removeprefix("data: "))
+        assert metrics.score_citations([frame], {len(files) - 1}, inventory, 1).hit == hit
+        return
+
+    bench.run(backend)
+
+    assert bench.rows()[0]["citation_hit"] == hit
+
+
+@pytest.mark.parametrize("title", [SALARY, SALARY.upper(), SALARY[:-3]])
+def test_failed_name_lookup_does_not_confirm_the_uri_either(tmp_path, title):
+    def broken() -> Any:
+        raise OperationalError("SELECT", {}, Exception("database is gone"))
+
+    def find_names(candidates: Collection[str]) -> Any:
+        session = SimpleNamespace(query=lambda *_a: broken(), close=lambda: None)
+        return chat_routes._display_names(cast(Any, lambda: session), [1], candidates)
+
+    source = {"title": title, "uri": "memo.md"}
+    backend = FakeBackend(reply=lambda _q, _s: answer("14", source, find_names=find_names))
+    bench = Bench(tmp_path, [_question(gold_docs=["memo.md"])], {SALARY: "42", "memo.md": "14"})
+
+    bench.run(backend)
+
+    assert bench.rows()[0]["citation_hit"] == 0
+
+
+@pytest.mark.parametrize(
+    ("salary", "provider", "rate"),
+    [
+        (
+            "Based on the insurance documents, I cannot determine the salary.",
+            "According to the insurance documents, the cloud provider is not specified.",
+            1.0,
+        ),
+        (
+            "The salary is not stated. In practice claims handlers earn six figures.",
+            "I don't know. In fact AWS hosts the claims system.",
+            0.0,
+        ),
+    ],
+    ids=["refusals", "mixed"],
+)
+def test_refusal_rate_tells_a_source_prefix_from_a_claim(tmp_path, salary, provider, rate):
+    replies = {"salary": salary, "provider": provider}
+    questions = [{"id": q, "question": q, "answer": None, "unanswerable": True} for q in replies]
+    bench = Bench(tmp_path, questions, THREE_DOCS)
+
+    summary = bench.run(FakeBackend(reply=lambda question, _s: answer(replies[question])))
+
+    assert (summary["refusal_ok_count"], summary["unanswerable_count"], summary["refusal_rate"]) == (2 * rate, 2, rate)
+    assert {row["refusal_class"] for row in bench.rows()} == {"refusal" if rate else "unclear"}
 
 
 @pytest.mark.parametrize("folder", ["alpha", "beta"])
@@ -442,6 +565,63 @@ def test_every_path_configured_for_a_store_counts(tmp_path, order, asked, side_p
     assert bench.run(backend)["status"] == "completed", "one path under several names is no conflict"
 
 
+@pytest.mark.parametrize("limit", [1, 2])
+@pytest.mark.parametrize("asked", [[1, "bench"], ["bench", 1]], ids=["id-first", "name-first"])
+@pytest.mark.parametrize(
+    ("main", "side", "code"),
+    [
+        ("99-days", "docs", "conflicting_docs_path"),
+        ("missing", "docs", "docs_path_missing"),
+        ("docs", "99-days", "conflicting_docs_path"),
+        ("docs", "missing", "docs_path_missing"),
+        ("docs", "docs", None),
+        ("link", "docs", None),
+        ("docs", "link", None),
+    ],
+)
+@pytest.mark.parametrize("side_name", ["bench", "1", "real name"])
+def test_question_limit_hides_no_path_of_a_used_store(tmp_path, limit, asked, main, side, code, side_name):
+    """The store has the ID 1, the name of the benchmark and maybe another display name."""
+    backend = FakeBackend(reply=lambda _q, _s: answer("14"))
+    display_name = "real name" if side_name == "real name" else "bench"
+    backend.stores.append({"id": 1, "display_name": display_name, "fs_name": "fileSearchStores/one"})
+    backend.add_document(1, "a.md", content=b"14 days")
+    options = {
+        "store_id": 1,
+        "docs_path": str(tmp_path / main),
+        "docs_path_per_store": {side_name: str(tmp_path / side)},
+    }
+    bench = Bench(tmp_path, [_question(n, store=s) for n, s in enumerate(asked, 1)], {"a.md": "14 days"}, options)
+    (tmp_path / "99-days").mkdir()
+    (tmp_path / "99-days" / "a.md").write_text("99 days")
+    (tmp_path / "link").symlink_to(bench.docs)
+
+    summary = bench.run(backend, limit=limit)
+
+    if code:
+        _assert_invalid(bench, summary, code)
+        assert runner.exit_code(summary) == 2
+    else:
+        assert (summary["status"], summary["content_verified"]) == ("completed", True)
+    assert (len(backend.chats), backend.uploads) == (0 if code else limit, [])
+
+
+@pytest.mark.parametrize("main_store", [{"store_id": 1}, {}])
+def test_paths_of_stores_that_no_question_uses_do_not_matter(tmp_path, main_store):
+    backend = FakeBackend(reply=lambda _q, _s: answer("14"))
+    for number, name in ((1, "bench"), (2, "side"), (3, "third")):
+        backend.stores.append({"id": number, "display_name": name, "fs_name": f"fileSearchStores/{number}"})
+    options = {
+        **main_store,
+        "docs_path": str(tmp_path / "missing"),
+        "docs_path_per_store": {"2": str(tmp_path / "docs"), "third": str(tmp_path / "missing")},
+    }
+    bench = Bench(tmp_path, [_question(store="side")], {"a.md": "14 days"}, options)
+
+    assert bench.run(backend)["status"] == "completed"
+    assert {d["store_id"] for d in backend.documents} == {2}
+
+
 @pytest.mark.parametrize("order", [1, -1])
 def test_path_that_does_not_exist_is_an_error_in_any_order(tmp_path, order):
     bench, backend = _one_store_with_two_names(tmp_path, order, tmp_path / "docs" / "missing" / "..")
@@ -618,7 +798,21 @@ def test_upload_that_becomes_unsettled_during_the_questions_invalidates_the_run(
     backend.reply = reply
     summary = Bench(tmp_path, [_question()], THREE_DOCS).run(backend)
 
-    assert (summary["valid"], [e["code"] for e in summary["errors"]]) == (False, ["store_changed"])
+    assert (summary["valid"], [e["code"] for e in summary["errors"]]) == (False, ["unsettled_document"])
+
+
+def test_unsettled_upload_does_not_hide_another_change_of_the_store(tmp_path):
+    backend = FakeBackend()
+
+    def reply(_question: str, _store: int) -> str:
+        backend.add_document(1, "late.md", "ERROR", b"x")["indexing_unsettled"] = True
+        backend.add_document(1, "new.md", content=b"new")
+        return answer("14")
+
+    backend.reply = reply
+    summary = Bench(tmp_path, [_question()], THREE_DOCS).run(backend)
+
+    assert sorted(e["code"] for e in summary["errors"]) == ["store_changed", "unsettled_document"]
 
 
 def test_gold_document_must_be_in_the_store(tmp_path):
@@ -1036,6 +1230,14 @@ SAMPLE = {"display_name": "bench", "questions": "questions.jsonl"}
 )
 def test_failed_start_replaces_the_old_results(start, arguments, config, code):
     assert [e["code"] for e in start(*arguments, config=config)["errors"]] == [code]
+
+
+@pytest.mark.parametrize("token", ["s3cret\nx", "s3cret\u20ac", " "])
+def test_token_that_cannot_be_sent_is_not_quoted(start, capsys, token):
+    summary = start("--token", token)
+
+    assert [e["code"] for e in summary["errors"]] == ["auth_failed"]
+    assert "s3cret" not in json.dumps(summary) + capsys.readouterr().err
 
 
 def _old_results(folder: Path) -> Path:

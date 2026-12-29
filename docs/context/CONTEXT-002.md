@@ -67,7 +67,7 @@ Upload & Ingestion Flow
 
 Ingestion Worker & Cost Logging
 - run_ingestion_sync locks document row, skips deleted/mismatched store, skips already running/done with op_name; sets status RUNNING.
-- Uploads via rag.upload_file (retry decorator), stores op_name (truncated 255), waits for completion with jitter/backoff up to GEMINI_INGESTION_TIMEOUT_S; sets status DONE or ERROR on timeout/failure; commits.
+- Uploads via rag.upload_file and is the only place that repeats an upload (up to GEMINI_RETRY_ATTEMPTS attempts), so that an attempt without an answer keeps the document unsettled. Stores op_name (truncated 255), waits for completion with jitter/backoff up to GEMINI_INGESTION_TIMEOUT_S; sets status DONE or ERROR on timeout/failure; commits.
 - On DONE logs index cost (QueryLog with model="INDEX"), increments token_usage_total. Always removes temp file.
 - index_document_job wraps for ARQ; has_ingestion_queue true when Redis URL valid; enqueue_ingestion_job submits to ARQ. Cron reset_stuck_documents marks RUNNING docs older than WATCHDOG_TTL_MINUTES as ERROR and clears op_name; scheduled per WATCHDOG_CRON_MINUTES.
 

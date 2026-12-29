@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from ..telemetry import log_json
 from ..config import settings
 from ..metrics import token_usage_total
-from ..services.citations import candidate_names, public_source
+from ..services.citations import candidate_names, public_source, similar_names
 from ..services.gemini_rag import RETRYABLE_EXCEPTIONS, get_rag_client
 from ..genai import redact_llm_error
 from ..auth import get_authorization, get_current_user
@@ -692,18 +692,25 @@ async def _client_gone(req: Request) -> bool:
     return gone
 
 
-def _display_names(session_factory: sessionmaker, store_ids: List[int], candidates: Collection[str]) -> set[str]:
-    """Which of the candidates are names of documents in these stores, which the caller must own."""
+def _display_names(
+    session_factory: sessionmaker, store_ids: List[int], candidates: Collection[str]
+) -> Optional[set[str]]:
+    """
+    Names of documents in these stores, which the caller must own, that the candidates may mean.
+
+    None if the names cannot be read.
+    """
     db = session_factory()
     try:
-        rows = db.query(Document.display_name).filter(
-            Document.store_id.in_(store_ids), Document.deleted_at.is_(None), Document.display_name.in_(candidates)
+        names = db.query(Document.display_name).filter(
+            Document.store_id.in_(store_ids), Document.deleted_at.is_(None), Document.display_name.is_not(None)
         )
-        return {name for (name,) in rows}
+        exact = {name for (name,) in names.filter(Document.display_name.in_(candidates))}
+        return exact | similar_names(lambda: [name for (name,) in names], candidates)
     except SQLAlchemyError as exc:
         # The answer is complete and saved. Without the names, less of a source is shown.
         logging.warning("Failed to look up cited documents", extra={"error_type": type(exc).__name__})
-        return set()
+        return None
     finally:
         db.close()
 
@@ -712,19 +719,20 @@ def _citation_frames(
     rag: Any,
     final_resp: Any,
     stores: Mapping[str, int] | None = None,
-    find_names: Callable[[Collection[str]], Collection[str]] | None = None,
+    find_names: Callable[[Collection[str]], Collection[str] | None] | None = None,
 ) -> Iterator[str]:
     """
     Map extracted citations to source-document SSE frames.
 
     `sourceId` is only the position in this answer. `uri`, `filename`, `storeId`,
-    `sourceType` ("web") and `shortened` (fields that lack a part) are optional. `stores` maps the queried stores from provider name
-    to ID, and `find_names` returns which of some names belong to documents in them.
+    `sourceType` ("web"), `shortened` (fields that lack a part) and `titleReplaced` are
+    optional. `stores` maps the queried stores from provider name to ID, and `find_names`
+    returns the documents in them that some names may mean, or None if it cannot tell.
     Sources from other stores are left out.
     """
     citations = rag.extract_citations_from_response(final_resp)
     candidates = {name for c in citations for name in candidate_names(c)}
-    known_names = find_names(candidates) if find_names and candidates else ()
+    known_names = (find_names(candidates) if candidates else ()) if find_names else None
     for c in citations:
         source = public_source(c, stores, known_names)
         if source is None:

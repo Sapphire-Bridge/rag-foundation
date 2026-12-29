@@ -21,7 +21,9 @@ from app.models import Document, DocumentStatus, QueryLog, Store
 from app.services.gemini_rag import (
     RETRYABLE_EXCEPTIONS,
     UploadResult,
+    _before_sleep_log,
     _extract_uploaded_file_id,
+    _wait_strategy,
     get_rag_client,
 )
 from app.genai import errors, redact_llm_error
@@ -44,14 +46,19 @@ def _op_status(rag: Any, op_name: str) -> dict[str, Any]:
 
 @retry(
     stop=stop_after_attempt(settings.GEMINI_RETRY_ATTEMPTS),
-    wait=wait_exponential(multiplier=0.5, min=1, max=6),
+    wait=_wait_strategy,
     retry=retry_if_exception_type(RETRYABLE_EXCEPTIONS),
     reraise=True,
+    before_sleep=_before_sleep_log,
 )
 def _upload_file_with_retry(
     rag: Any, store: Store, local_path: str, display_name: str | None, unanswered: list[Exception]
 ) -> UploadResult:
-    """Upload a file. `unanswered` collects the failed attempts that the provider may have accepted."""
+    """
+    Upload a file. This is the only place that repeats an upload.
+
+    `unanswered` collects the failed attempts that the provider may have accepted.
+    """
     try:
         return rag.upload_file(store.fs_name, local_path, display_name=display_name)
     except Exception as exc:
@@ -166,7 +173,7 @@ def run_ingestion_sync(
     Steps:
     - validate doc/store ownership and soft-delete state
     - update status PENDING/ERROR -> RUNNING
-    - upload to Gemini (with retries baked into client)
+    - upload to Gemini, with retries
     - poll once for operation status; set DONE/ERROR accordingly
     - log index cost and clean up temp file
     """

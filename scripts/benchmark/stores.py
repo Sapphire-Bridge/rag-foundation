@@ -199,7 +199,10 @@ def check_files_unchanged(store: PreparedStore) -> None:
 
 def check_unchanged(client: Any, store: PreparedStore) -> list[dict[str, Any]]:
     """Errors if the store no longer holds what was checked before the questions."""
-    if _state(_indexed_documents(client, store.id)) == store.documents:
-        return []
-    message = f"The documents in store {store.name} changed while the questions were running"
-    return [run_error("store_changed", message, store=store.name)]
+    documents = _indexed_documents(client, store.id)
+    errors = [{**error, "store": store.name} for error in _unsettled(documents)]
+    # Before the questions there was no failed upload in the list, or the run would not have started.
+    if _state([d for d in documents if d.get("status") != "ERROR"]) != store.documents:
+        message = f"The documents in store {store.name} changed while the questions were running"
+        errors.append(run_error("store_changed", message, store=store.name))
+    return errors

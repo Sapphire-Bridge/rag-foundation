@@ -8,6 +8,8 @@ import pytest
 
 from app.models import ChatHistory, ChatSession, Document, QueryLog, Store, User
 from app.routes import chat as chat_routes
+from app.services.citations import similar_names
+from tests.fixtures.benchmark import source_frames
 
 
 def _payload(frame: str) -> dict:
@@ -139,6 +141,24 @@ def test_source_from_another_store_is_left_out(stores):
 
     assert [_payload(f)["sourceId"] for f in frames] == (["cit-1"] if stores else [])
     assert "secret" not in "".join(frames)
+
+
+OWN_AND_OTHER_STORE = "https://svc.invalid/v1beta/fileSearchStores/{}/documents/2"
+
+
+@pytest.mark.parametrize(
+    "query", ["", "?alt=media", "?label=%23note", "?label=%3F", "?q=100%25", "?a=%2523&b=%253F", "#%23", "?x=%00"]
+)
+def test_uri_of_another_store_is_noticed_whatever_its_query_holds(query):
+    def frames(store: str) -> str:
+        source = {"title": "memo.md", "store": "fileSearchStores/a", "uri": OWN_AND_OTHER_STORE.format(store) + query}
+        return source_frames(source, stores={"fileSearchStores/a": 1}, names={"memo.md"})
+
+    assert frames("b") == ""
+    own = _payload(frames("a"))
+    assert (own["title"], own["storeId"]) == ("memo.md", 1)
+    assert not {"uri", "filename"} & set(own)
+    assert "svc.invalid" not in json.dumps(own) and "label" not in json.dumps(own)
 
 
 @pytest.mark.parametrize(
@@ -276,6 +296,18 @@ def test_document_names_come_only_from_the_queried_stores(session_factory, db_se
     names = chat_routes._display_names(session_factory, [71], {"own.md", "foreign.md", "gone.md", "other.md"})
 
     assert names == {"own.md"}
+
+
+def test_all_document_names_are_read_only_for_a_title_that_needs_them():
+    def read_names() -> list[str]:
+        reads.append(1)
+        return ["Policies (2026)/HR/salary.md", "memo.md"]
+
+    reads: list[int] = []
+    usual = {"memo", "beta/policy.md", "gs://bucket/7/policy.md", "Section A.B", "See gs://bucket/a.md"}
+
+    assert (similar_names(read_names, usual), reads) == (set(), [])
+    assert similar_names(read_names, usual | {"Policies (2026)/HR/SALARY"}) == {"Policies (2026)/HR/salary.md"}
 
 
 def test_finish_frame_exposes_frontend_usage_contract():

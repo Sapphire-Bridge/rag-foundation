@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Any, Collection, Mapping, Optional
+from typing import Any, Callable, Collection, Iterable, Mapping, Optional
 from urllib.parse import unquote
 
 PLACEHOLDER_TITLE = "Source"
@@ -24,7 +24,7 @@ _PROVIDER_RESOURCE_RE = re.compile(r"(^|/)(fileSearchStores|files|corpora|operat
 _ONLY_PROVIDER_RESOURCE_RE = re.compile(
     r"(^|/)(fileSearchStores|files|corpora|operations)/[^/.]+(/documents/[^/.]+)?/?$"
 )
-_STORE_RESOURCE_RE = re.compile(r"(?:^|/)(fileSearchStores/[^/?#]+)")
+_STORE_RESOURCE_RE = re.compile(r"(?:^|[/=])(fileSearchStores/[^/?#&]+)")
 # A location inside other text, such as "See gs://bucket/a.md", "in /srv/a.md" or "(/srv/a.md)".
 _EMBEDDED_LOCATION_RE = re.compile(
     r"[a-z][a-z0-9+.-]+:/"
@@ -37,6 +37,7 @@ _EMBEDDED_LOCATION_RE = re.compile(
 _LOCATION_IN_TITLE_RE = re.compile(
     r"(?<![\w\u20ac$\u00a3%])/[^\s/]+/|(?<![\w.])\.\./|[?#;&][\w.~%-]+=\S|\.[a-z0-9]{1,5}[?#]\S", re.IGNORECASE
 )
+_FILE_EXTENSION_RE = re.compile(r"\.[a-z][a-z0-9]{0,8}$", re.IGNORECASE)
 _MAX_DECODING_ROUNDS = 3
 
 
@@ -83,10 +84,16 @@ def _parse_location(uri: Any) -> Optional[tuple[list[str], bool]]:
     return segments, internal or ".." in segments
 
 
-def named_store(value: Any) -> Optional[str]:
-    """Provider name of the store a resource name or URL lies in, for example "fileSearchStores/a"."""
-    match = _STORE_RESOURCE_RE.search(_decode(value) or "")
-    return match.group(1) if match else None
+def named_stores(value: Any) -> set[str]:
+    """
+    Provider names of the stores in a resource name or URL, for example "fileSearchStores/a".
+
+    Nothing here is shown to anyone, so unlike in `_decode` no encoding makes the text unusable.
+    """
+    text = value if isinstance(value, str) else ""
+    for _ in range(_MAX_DECODING_ROUNDS):
+        text = unquote(text)
+    return set(_STORE_RESOURCE_RE.findall(text.replace("\\", "/")))
 
 
 def _is_shortened(value: Any, sent: Optional[str]) -> bool:
@@ -97,7 +104,7 @@ def _is_shortened(value: Any, sent: Optional[str]) -> bool:
         return False
     if location := _parse_location(value):
         segments, _internal = location
-        return len(segments) > 1 and sent != "/".join(segments)
+        return len(segments) > 1 and not (sent and _is_same_name("/".join(segments), sent))
     text = _decode(value)
     if text is None:
         return True
@@ -123,6 +130,42 @@ def _looks_like_location(title: str) -> bool:
         or re.match(r"^\S*[?#]\S*$", text)
         and re.search(r"[/=]", text)
     )
+
+
+def _document_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name.strip()).replace("\\", "/").lower()
+
+
+def _is_same_name(reference: str, name: str) -> bool:
+    """Whether a reference means this name, apart from upper case and an extension it leaves out."""
+    ref, key = _document_key(reference), _document_key(name)
+    stem, dot, _extension = key.rpartition(".")
+    return ref == key or bool(dot) and ref == stem and "." not in ref.rsplit("/", 1)[-1]
+
+
+def _title_as_path(title: Any) -> Optional[str]:
+    """
+    A title that looks like a location, but as a whole could be a document name. None for all others.
+
+    "Policies (2026)/HR/salary.md" looks like text followed by "/HR/salary.md". Only the names
+    in the store tell what it is.
+    """
+    if not isinstance(title, str) or not _looks_like_location(title):
+        return None
+    location = _parse_location(re.split(r"[?#]", title, maxsplit=1)[0])
+    return "/".join(location[0]) if location and not location[1] else None
+
+
+def similar_names(read_names: Callable[[], Iterable[str]], candidates: Collection[str]) -> set[str]:
+    """
+    Which document names end with the file name of a title that only the store can explain.
+
+    `read_names` returns all names. It is called only if there is such a title, which is rare.
+    """
+    files = [path.rsplit("/", 1)[-1] for candidate in candidates if (path := _title_as_path(candidate))]
+    if not files:
+        return set()
+    return {name for name in read_names() if any(_is_same_name(file, name.rsplit("/", 1)[-1]) for file in files)}
 
 
 def candidate_names(citation: Mapping[str, Any]) -> set[str]:
@@ -153,38 +196,65 @@ def _public_reference(uri: Any, known_names: Collection[str]) -> dict[str, str]:
     return {**({"uri": known} if known else {}), "filename": segments[-1]}
 
 
-def _public_title(title: Any, reference: Mapping[str, str], known_names: Collection[str]) -> str:
+def _may_name_a_file(title: str, known_names: Optional[Collection[str]]) -> bool:
+    """
+    Whether a title that is not shown could be a file name, and not a description or an ID.
+
+    If the title is replaced by the name in the URI, this is all that is left of a contradiction.
+    """
+    text = _decode(re.split(r"[?#]", title, maxsplit=1)[0])
+    if text is None:
+        return True
+    if _ONLY_PROVIDER_RESOURCE_RE.search(text) or _EMBEDDED_LOCATION_RE.search(_SCHEME_RE.sub("", text)):
+        return False
+    filename = text.rsplit("/", 1)[-1]
+    return (
+        known_names is None
+        or bool(_FILE_EXTENSION_RE.search(filename))
+        or any(_is_same_name(filename, name.rsplit("/", 1)[-1]) for name in known_names)
+    )
+
+
+def _public_title(title: Any, reference: Mapping[str, str], known_names: Optional[Collection[str]]) -> tuple[str, bool]:
+    """The visible title, and whether it replaces one that may name another document."""
     fallback = reference.get("filename") or PLACEHOLDER_TITLE
     if not isinstance(title, str) or not title.strip():
-        return fallback
-    if unicodedata.normalize("NFC", title.strip()) in known_names or not _looks_like_location(title):
-        return title
-    location = _parse_location(title)
-    if location and not location[1]:
-        return fallback  # looks relative, but is a location after other text: "[Note]/srv/a.md"
-    named = _public_reference(title, known_names)
-    return named.get("uri") or named.get("filename") or fallback
+        return fallback, False
+    names = known_names or ()
+    if unicodedata.normalize("NFC", title.strip()) in names or not _looks_like_location(title):
+        return title, False
+    if path := _title_as_path(title):
+        same = [path] if path in names else [name for name in names if _is_same_name(path, name)]
+        if len(same) == 1:
+            return same[0], False
+    elif _parse_location(title):  # a storage location with a file name of its own
+        named = _public_reference(title, names)
+        return named.get("uri") or named["filename"], False
+    return fallback, _may_name_a_file(title, known_names)
 
 
 def public_source(
-    citation: Mapping[str, Any], stores: Optional[Mapping[str, int]], known_names: Collection[str]
+    citation: Mapping[str, Any], stores: Optional[Mapping[str, int]], known_names: Optional[Collection[str]]
 ) -> Optional[dict[str, Any]]:
     """
     The visible fields of one source, or None if it belongs to a store outside this request.
 
     `stores` maps the queried stores from provider name to ID. `storeId` is only set if the
     provider named the store. If it did not, the field is missing: nothing is inferred.
+    `known_names` are the documents in these stores that the citation may mean, or None if
+    they could not be looked up.
     `shortened` lists the fields of which a part had to be left out, so that nobody takes
-    the rest for all the provider said.
+    the rest for all the provider said. `titleReplaced` is set if the title is not the
+    provider's, which may have named another document: it says nothing beyond the URI.
     """
     if citation.get("source_type") == "web":
-        title = _public_title(citation.get("title"), {}, ())
+        title, _replaced = _public_title(citation.get("title"), {}, ())
         return {"title": title, "snippet": citation.get("snippet"), "sourceType": "web"}
     store = citation.get("store")
     if store and stores is not None and store not in stores:
         return None
-    reference = _public_reference(citation.get("uri"), known_names)
-    title = _public_title(citation.get("title"), reference, known_names)
+    reference = _public_reference(citation.get("uri"), known_names or ())
+    title, replaced = _public_title(citation.get("title"), reference, known_names)
     sent = {"uri": reference.get("uri") or reference.get("filename"), "title": title}
     shortened = [key for key, value in sent.items() if _is_shortened(citation.get(key), value)]
     return {
@@ -193,4 +263,5 @@ def public_source(
         **reference,
         **({"storeId": stores[store]} if store and stores else {}),
         **({"shortened": shortened} if shortened else {}),
+        **({"titleReplaced": True} if replaced else {}),
     }

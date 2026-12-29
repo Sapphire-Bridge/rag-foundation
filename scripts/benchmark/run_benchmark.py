@@ -15,8 +15,10 @@ import asyncio
 import concurrent.futures
 import csv
 import datetime
+import difflib
 import json
 import math
+import re
 import sys
 import time
 import uuid
@@ -51,7 +53,9 @@ CLOSE_TIMEOUT_S = 1.0  # for closing a connection whose answer is already known
 # Options of older configs that the chat API does not know.
 IGNORED_OPTIONS = ("top_k", "language")
 _T = TypeVar("_T")
-CITATION_FIELDS = ("title", "snippet", "sourceId", "doc_id", "documentId", "uri", "filename", "storeId", "sourceType")
+CITATION_FIELDS = tuple(
+    "title snippet sourceId doc_id documentId uri filename storeId sourceType titleReplaced".split()
+)
 CSV_FIELDS = (
     "run_id bench id content_verified question domain difficulty context_doc expected_behavior pred_answer "
     "gold_answer unanswerable em f1 refusal_ok refusal_class citation_hit document_recall latency_ms "
@@ -517,24 +521,26 @@ def _paths_per_store(
     """
     Every path the configuration gives for each used store, whatever name it uses there.
 
-    A name in `docs_path_per_store` means the store of the questions that use it. Without
-    such a question it can still mean a used store: by its display name or its ID.
+    `store_ids` holds only the names that the questions of this run use. The others can mean
+    the same stores, so each configured name is looked up, too: the main store by its ID or
+    display name, a name in `docs_path_per_store` by display name and by ID.
     """
-    targets: dict[str, set[int]] = {}
+    rows = client.list_stores()
+
+    def find(name: str) -> set[int]:
+        named = [int(r["id"]) for r in rows if r.get("display_name") == name][:1]  # like ApiClient.find_store
+        if name == bench.display_name:
+            return {bench.store_id} if bench.store_id else set(named)
+        return {*named, *(int(r["id"]) for r in rows if str(r["id"]) == name)}
+
+    asked: dict[str, set[int]] = {}
     for key, store_id in store_ids.items():
-        targets.setdefault(bench.display_name if key is None else str(key), set()).add(store_id)
+        asked.setdefault(bench.display_name if key is None else str(key), set()).add(store_id)
     paths: dict[int, list[Path]] = {store_id: [] for store_id in store_ids.values()}
-    main_ids = {store_id for key, store_id in store_ids.items() if key in (None, bench.display_name)}
-    configured = [(main_ids, bench.docs_path)]
-    if any(name not in targets for name, path in bench.docs_path_per_store.items() if path):
-        rows = client.list_stores()
-        for name in bench.docs_path_per_store:
-            found = [r for r in rows if r.get("display_name") == name] or [r for r in rows if str(r["id"]) == name]
-            targets.setdefault(name, {int(r["id"]) for r in found})
-    configured += [(targets.get(name, set()), path) for name, path in bench.docs_path_per_store.items()]
+    configured = [(bench.display_name, bench.docs_path), *bench.docs_path_per_store.items()]
     errors = []
-    for ids, path in configured:
-        used = ids & paths.keys()
+    for name, path in configured:
+        used = (find(name) | asked.get(name, set())) & paths.keys()
         if path is None or not used:
             continue
         if not path.is_dir():  # before resolving: "docs/missing/.." is not the same as "docs"
@@ -805,25 +811,49 @@ def _default_out_dir(bench: str) -> Path:
     return Path("artifacts/benchmarks") / bench
 
 
+def _out_dir(value: str) -> str:
+    if not value:  # for example an unset variable: --out-dir "$RESULTS"
+        raise argparse.ArgumentTypeError("the folder has no name")
+    return value
+
+
 def _intended_output(argv: list[str]) -> Optional[tuple[Path, str]]:
     """
     Output folder and benchmark of a command line that is wrong elsewhere. None if that is not certain.
 
-    Abbreviations count as in the real parser. An option without its value is not certain.
+    Results of an earlier run are lost if this is a wrong guess. So it must be certain that a
+    run was meant and no help, and that no part of the command line could mean another folder.
+    An unknown option is harmless only if it is clearly a misspelled other option.
     """
-    out = _ArgumentParser(add_help=False)
-    out.add_argument("--out-dir", nargs="?", default="")
-    names = _ArgumentParser(add_help=False)
-    names.add_argument("--bench", nargs="?", default=DEFAULT_BENCH)
-    names.add_argument("--base-url", nargs="?")  # makes "--b" ambiguous here, too
-    try:
-        bench = names.parse_known_args(argv)[0].bench
-    except _UsageError:
-        bench = None
-    out_dir = out.parse_known_args(argv)[0].out_dir
-    if out_dir:
-        return Path(out_dir), bench or "unknown"
-    return (_default_out_dir(bench), bench) if bench and out_dir is not None else None
+    nargs = {option: action.nargs for action in _parser()._actions for option in action.option_strings}
+    out_dir, bench = "", DEFAULT_BENCH
+    rest = list(argv)
+    while rest:
+        option, has_value, value = rest.pop(0).partition("=")
+        if not option.startswith("-") or option == "--":
+            return None  # belongs to no option
+        # Abbreviations count as in the real parser.
+        meant = [option] if option in nargs else [known for known in nargs if known.startswith(option)]
+        if option.startswith("-h") or "--help" in meant:
+            return None
+        misspelled = not meant
+        if misspelled:
+            meant = difflib.get_close_matches(option.lower().replace("_", "-"), nargs, n=1, cutoff=0.8)
+            if not meant or meant == ["--out-dir"]:
+                return None
+        # Only a flag takes no value. A negative number is a value, everything else with "-" is an option.
+        is_flag = not misspelled and nargs[meant[0]] == 0
+        if not is_flag and not has_value and rest and re.match(r"[^-]|-\d+$|-\d*\.\d+$", rest[0]):
+            value = rest.pop(0)
+        if meant == ["--out-dir"]:
+            if not value:
+                return None
+            out_dir = value
+        elif "--bench" in meant:
+            bench = "" if misspelled or len(meant) > 1 else value
+    if not out_dir and not bench:
+        return None
+    return Path(out_dir) if out_dir else _default_out_dir(bench), bench or "unknown"
 
 
 def _parser() -> _ArgumentParser:
@@ -834,7 +864,7 @@ def _parser() -> _ArgumentParser:
     p.add_argument("--email", help="Email for auth; uses /auth/token unless --password is set")
     p.add_argument("--password", help="Password for /auth/login (optional)")
     p.add_argument("--token", help="Existing bearer token (skips login)")
-    p.add_argument("--out-dir", help="Output directory (defaults to artifacts/benchmarks/<bench>)")
+    p.add_argument("--out-dir", type=_out_dir, help="Output directory (defaults to artifacts/benchmarks/<bench>)")
     p.add_argument("--limit", type=int, help="Limit number of questions")
     p.add_argument(
         "--timeout",
@@ -868,7 +898,10 @@ def _start(args: argparse.Namespace) -> tuple[BenchmarkDef, ApiClient]:
         raise InvalidRun([run_error("auth_missing", message)])
     options = {"timeout": args.timeout, "retry_budget_s": args.retry_budget}
     if args.token:
-        return bench, ApiClient(args.base_url, args.token, **options)
+        token = args.token.strip()
+        if not token or not token.isascii() or not token.isprintable():  # the HTTP library would quote it
+            raise InvalidRun([run_error("auth_failed", "The token holds characters that cannot be sent")])
+        return bench, ApiClient(args.base_url, token, **options)
     try:
         return bench, ApiClient.from_credentials(args.base_url, args.email, args.password, **options)
     except (httpx.HTTPError, httpx.InvalidURL) as exc:

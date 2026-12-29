@@ -44,11 +44,16 @@ def delta(text: Any) -> str:
     return f"data: {json.dumps({'type': 'text-delta', 'id': 't', 'delta': text})}\n\n"
 
 
-def source_frames(*sources: dict[str, Any], stores: dict[str, int], names: Collection[str] = ()) -> str:
+def source_frames(
+    *sources: dict[str, Any],
+    stores: dict[str, int],
+    names: Collection[str] = (),
+    find_names: Callable[[Collection[str]], Any] | None = None,
+) -> str:
     """
     Send provider sources through the installed SDK types and the backend's own SSE formatting.
 
-    `names` are the documents in the queried stores.
+    `names` are the documents in the queried stores. `find_names` replaces this simple lookup.
     """
     chunks: list[dict[str, Any]] = []
     for s in sources:
@@ -61,13 +66,11 @@ def source_frames(*sources: dict[str, Any], stores: dict[str, int], names: Colle
     response = sdk_types.GenerateContentResponse.model_validate(
         {"candidates": [{"groundingMetadata": {"groundingChunks": chunks}}]}
     )
-    return "".join(chat_routes._citation_frames(GeminiRag, response, stores, set(names).intersection))
+    return "".join(chat_routes._citation_frames(GeminiRag, response, stores, find_names or set(names).intersection))
 
 
-def answer(
-    text: str, *sources: dict[str, Any], stores: dict[str, int] | None = None, names: Collection[str] = ()
-) -> str:
-    return delta(text) + source_frames(*sources, stores=stores or {}, names=names) + FINISH + DONE
+def answer(text: str, *sources: dict[str, Any], stores: dict[str, int] | None = None, **lookup: Any) -> str:
+    return delta(text) + source_frames(*sources, stores=stores or {}, **lookup) + FINISH + DONE
 
 
 def parse_upload(request: httpx.Request) -> tuple[dict[str, str], str, bytes]:

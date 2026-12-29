@@ -61,8 +61,18 @@ _SOURCE_WORDS = (
     r"|above|relevant|current|documents?|documentation|context|texts?|sources?|files?|materials?|excerpts?|passages?"
     r"|information|contents?|knowledge|base|search|results?|data|store)"
 )
+# Up to two more words can name the source: "the insurance documents", "the Claims Handling
+# Guide". A claim needs more: "in the contract AWS stores data", "in practice AWS stores data".
+_NAMED_SOURCE = (
+    r"(((the|your|our|my|all|any) )?((provided|given|available|supplied|uploaded|retrieved|attached|relevant|current) )?"
+    r"((?!(is|are|was|were|be|has|have|had|it|they|we|he|she|i)\b)[\w'&-]+ ){0,2}"
+    r"(documents?|documentation|context|texts?|sources?|files?|materials?|excerpts?|passages?|information|contents?"
+    r"|contracts?|agreements?|polic(y|ies)|guides?|handbooks?|manuals?|reports?)"
+    r"( (you )?(provided|given|available|supplied|uploaded|have))?)"
+)
 _FRAGMENT_RE = re.compile(
     rf"^(based on|according to|in|from|within|for|about)( {_SOURCE_WORDS})+$"
+    rf"|^(based on|according to|in|from|within) {_NAMED_SOURCE}$"
     r"|^in (fact|short|summary|conclusion|general|this case)$"
     r"|^(regarding|concerning|about|for|or|nor) (the|a|an|any|this|that|your|its|their) [\w'-]+$"
     r"|^(the|a|an|any|its|their) [\w'-]+$",
@@ -134,7 +144,8 @@ def classify_refusal(text: str) -> str:
     prefers "unclear" to a wrong "refusal".
     """
     refused = doubtful = False
-    for clause in _CLAUSE_RE.split((text or "").replace("\u2019", "'")):
+    text = re.sub(r"[^\S\n]+", " ", (text or "").replace("\u2019", "'"))  # a line break separates clauses
+    for clause in _CLAUSE_RE.split(text):
         clause = (clause or "").strip(" ,.\"'*_-")
         if not clause:
             continue
@@ -249,8 +260,11 @@ def _may_be_another(citation: Mapping[str, Any], document_id: int, inventory: It
     Whether the backend shortened a field in a way that hides a contradiction.
 
     It leaves out folders that are internal or unknown to it. What is left of the field then
-    fits every document whose path ends with it. If nothing is left, it could fit any.
+    fits every document whose path ends with it. If nothing is left, it could fit any. A
+    replaced title is taken from the URI, so it does not confirm the URI.
     """
+    if citation.get("titleReplaced"):
+        return True
     for key in citation.get("shortened") or ():
         rest = citation.get(key) or (citation.get("filename") if key == "uri" else None)
         if not rest or rest == _PLACEHOLDER_TITLE:
