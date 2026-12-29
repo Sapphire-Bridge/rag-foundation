@@ -71,7 +71,7 @@ The backend allows 10 chat requests per user and minute by default. The runner w
 - `--email` / `--password` for login, or `--token` to skip login
 - `--out-dir` override output directory
 - `--limit` cap number of questions
-- `--timeout` seconds per attempt, between two chunks and in total (default 60)
+- `--timeout` seconds for a whole chat attempt, from connecting to the last byte (default 60). Waits between attempts are limited by `--retry-budget` instead. For uploads and other requests it limits each network step
 - `--retry-budget` seconds a request may wait for retries (default 150)
 - `--skip-upload` upload nothing; the store is still checked
 - `--max-upload-mb` max file size to upload (default 25)

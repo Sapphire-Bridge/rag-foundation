@@ -148,6 +148,7 @@ class FakeBackend:
 def api_client(handler: Callable[[httpx.Request], httpx.Response]) -> Any:
     client = load("run_benchmark").ApiClient("http://test/api", token="test")
     client.session = httpx.Client(transport=httpx.MockTransport(handler))
+    client.chat_transport = httpx.MockTransport(handler)
     return client
 
 

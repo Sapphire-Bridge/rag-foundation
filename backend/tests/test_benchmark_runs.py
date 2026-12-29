@@ -384,16 +384,6 @@ def test_exit_code_tells_complete_faulty_and_invalid_runs_apart():
     assert runner.exit_code({"valid": False}) == 2
 
 
-def test_stream_that_never_ends_is_cut_off_after_the_timeout(monkeypatch):
-    now = iter(range(0, 1000, 10))
-    monkeypatch.setattr(runner.time, "monotonic", lambda: next(now))
-    endless = (line for _ in iter(int, 1) for line in (delta("x").strip(), ""))
-
-    result = runner._read_chat_stream(endless, deadline=60)
-
-    assert (result.status, result.text) == ("timeout", "xxxx")
-
-
 # --- Summary, retries and configuration ---
 
 

@@ -11,6 +11,7 @@ Exit codes: 0 all rows ok, 1 completed with row errors, 2 no valid quality resul
 from __future__ import annotations
 
 import argparse
+import asyncio
 import concurrent.futures
 import csv
 import datetime
@@ -22,7 +23,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, AsyncIterable, Callable, Coroutine, Optional, TypeVar
 
 import httpx
 
@@ -46,6 +47,7 @@ RETRY_STATUS_CODES = frozenset({429, 500, 502, 503})
 POLL_INTERVAL_S = 2.0
 # Options of older configs that the chat API does not know.
 IGNORED_OPTIONS = ("top_k", "language")
+_T = TypeVar("_T")
 CITATION_FIELDS = ("title", "snippet", "sourceId", "doc_id", "documentId", "uri", "filename", "storeId")
 CSV_FIELDS = (
     "run_id bench id content_verified question domain difficulty context_doc expected_behavior pred_answer "
@@ -154,61 +156,62 @@ class ChatAnswer:
     attempts: int = 1
 
 
-def _read_chat_stream(lines: Iterable[str], deadline: float) -> ChatAnswer:
+async def _read_chat_stream(lines: AsyncIterable[str], answer: ChatAnswer) -> None:
     """
-    Read one SSE answer. It is complete only with `finish` followed by `[DONE]`.
+    Read one SSE answer into `answer`. It is complete only with `finish` followed by `[DONE]`.
 
-    The first problem decides the status. Text received before it is kept.
+    The first problem decides the status. Text and citations are stored as they arrive,
+    so they are kept if reading is interrupted.
     """
-    chunks: list[str] = []
-    citations: list[dict[str, Any]] = []
-    model: Optional[str] = None
     finished = False
-    status = "incomplete_stream"
-    try:
-        for raw in lines:
-            if time.monotonic() > deadline:
-                status = "timeout"
-                break
-            if not raw.startswith("data:"):
-                continue
-            data = raw[len("data:") :].strip()
-            if data == "[DONE]":
-                status = "ok" if finished else "incomplete_stream"
-                break
-            try:
-                payload = json.loads(data)
-            except ValueError:
-                payload = None
-            if not isinstance(payload, dict):
-                status = "sse_parse_error"
-                break
-            ptype = payload.get("type")
-            if ptype == "error":
-                status = f"sse_error_{payload.get('code') or payload.get('errorText') or 'unknown'}"
-                break
+    answer.status = "incomplete_stream"
+    async for raw in lines:
+        if not raw.startswith("data:"):
+            continue
+        data = raw[len("data:") :].strip()
+        if data == "[DONE]":
             if finished:
-                status = "sse_order_error"
-                break
-            if ptype == "text-delta":
-                if not isinstance(payload.get("delta"), str):
-                    status = "sse_parse_error"
-                    break
-                chunks.append(payload["delta"])
-            elif ptype == "source-document":
-                citations.append({key: payload[key] for key in CITATION_FIELDS if key in payload})
-            elif ptype == "finish":
-                if payload.get("finishReason") != "stop":
-                    status = f"finish_{payload.get('finishReason')}"
-                    break
-                finished = True
-                usage = payload.get("usage")
-                model = usage.get("model") if isinstance(usage, dict) else None
-    except httpx.TimeoutException:
-        status = "timeout"
-    except httpx.RequestError:
-        status = "connection_error"
-    return ChatAnswer("".join(chunks).strip(), citations, status, model)
+                answer.status = "ok"
+            return
+        try:
+            payload = json.loads(data)
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            answer.status = "sse_parse_error"
+            return
+        ptype = payload.get("type")
+        if ptype == "error":
+            answer.status = f"sse_error_{payload.get('code') or payload.get('errorText') or 'unknown'}"
+            return
+        if finished:
+            answer.status = "sse_order_error"
+            return
+        if ptype == "text-delta":
+            if not isinstance(payload.get("delta"), str):
+                answer.status = "sse_parse_error"
+                return
+            answer.text += payload["delta"]
+        elif ptype == "source-document":
+            answer.citations.append({key: payload[key] for key in CITATION_FIELDS if key in payload})
+        elif ptype == "finish":
+            if payload.get("finishReason") != "stop":
+                answer.status = f"finish_{payload.get('finishReason')}"
+                return
+            finished = True
+            usage = payload.get("usage")
+            answer.model = usage.get("model") if isinstance(usage, dict) else None
+
+
+def _run_without_lingering(attempt: Coroutine[Any, Any, _T]) -> _T:
+    """Like `asyncio.run`, which would also wait for helper threads, such as a name lookup that hangs."""
+    loop = asyncio.new_event_loop()
+    try:
+        result = loop.run_until_complete(attempt)
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        return result
+    finally:
+        loop.close()
 
 
 class ApiClient:
@@ -222,6 +225,7 @@ class ApiClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.retry_budget_s = retry_budget_s
+        self.chat_transport: Optional[httpx.AsyncBaseTransport] = None  # None: a real connection
         self.session = httpx.Client(
             timeout=timeout,
             headers={
@@ -310,11 +314,41 @@ class ApiClient:
                 raise TimeoutError(f"Upload polling exceeded {poll_timeout_s}s for {file_path}")
             time.sleep(delay)
 
+    async def _ask_once(self, body: dict[str, Any], timeout: float) -> tuple[ChatAnswer, Optional[httpx.Response]]:
+        """
+        One attempt, from connecting to the end of the stream, in at most `timeout` seconds.
+
+        The limit has to interrupt the attempt from outside: an httpx timeout starts anew
+        with every received block, so a slow or dripping server could exceed it at will.
+        """
+        answer = ChatAnswer("", [], "connection_error")
+        resp: Optional[httpx.Response] = None
+        try:
+            async with (
+                asyncio.timeout(timeout),
+                httpx.AsyncClient(
+                    headers=self.session.headers, timeout=timeout, transport=self.chat_transport
+                ) as session,
+                session.stream(
+                    "POST", f"{self.base_url}/chat", json=body, headers={"Accept": "text/event-stream"}
+                ) as resp,
+            ):
+                if resp.is_success:
+                    await _read_chat_stream(resp.aiter_lines(), answer)
+                else:
+                    answer.status = f"http_error_{resp.status_code}"
+        except (TimeoutError, httpx.TimeoutException):
+            answer.status = "timeout"
+        except httpx.RequestError:
+            answer.status = "connection_error"
+        answer.text = answer.text.strip()
+        return answer, resp
+
     def ask(
         self, store_id: int, question: str, timeout: Optional[float] = None, model: Optional[str] = None
     ) -> ChatAnswer:
         """
-        Ask one question. `timeout` limits each attempt, both between two chunks and in total.
+        Ask one question. `timeout` limits each whole attempt; waits between attempts do not count.
 
         Only an HTTP error before the stream is retried. Once a stream has begun, the
         backend may already have produced an answer, so its errors are final.
@@ -327,25 +361,10 @@ class ApiClient:
         started = time.perf_counter()
         while True:
             attempt_started = time.perf_counter()
-            try:
-                with self.session.stream(
-                    "POST",
-                    f"{self.base_url}/chat",
-                    json=body,
-                    headers={"Accept": "text/event-stream"},
-                    timeout=timeout,
-                ) as resp:
-                    if resp.is_success:
-                        answer = _read_chat_stream(resp.iter_lines(), time.monotonic() + timeout)
-                    else:
-                        answer = ChatAnswer("", [], f"http_error_{resp.status_code}")
-            except httpx.TimeoutException:
-                resp, answer = None, ChatAnswer("", [], "timeout")
-            except httpx.RequestError:
-                resp, answer = None, ChatAnswer("", [], "connection_error")
+            answer, resp = _run_without_lingering(self._ask_once(body, timeout))
             answer.latency_ms = round((time.perf_counter() - attempt_started) * 1000, 1)
             answer.attempts = retry.attempts
-            if resp is None or resp.is_success or not retry.wait(resp):
+            if resp is None or not answer.status.startswith("http_error_") or not retry.wait(resp):
                 break
         answer.total_ms = round((time.perf_counter() - started) * 1000, 1)
         answer.wait_ms = round(retry.waited_s * 1000, 1)
@@ -630,7 +649,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--token", help="Existing bearer token (skips login)")
     p.add_argument("--out-dir", help="Output directory (defaults to artifacts/benchmarks/<bench>)")
     p.add_argument("--limit", type=int, help="Limit number of questions")
-    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="Seconds per attempt (default 60)")
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_S,
+        help="Seconds for a whole chat attempt, from connecting to the last byte (default 60)",
+    )
     p.add_argument(
         "--retry-budget",
         type=float,

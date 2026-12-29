@@ -35,7 +35,7 @@ CLI Usage
 - Install deps: `pip install httpx pyyaml`
 - Run: `python -m scripts.benchmark.run_benchmark --bench sample --email you@example.com --base-url http://localhost:8000/api`
 - Or: `python -m scripts.benchmark.run_benchmark --bench sample --token $JWT`
-- Flags: `--limit` question cap; `--timeout` seconds per attempt (default 60); `--retry-budget` (default 150); `--skip-upload`; `--max-upload-mb`; `--model` override all questions; `--config` to point at custom benchmarks.yml.
+- Flags: `--limit` question cap; `--timeout` seconds for a whole chat attempt (default 60); `--retry-budget` (default 150); `--skip-upload`; `--max-upload-mb`; `--model` override all questions; `--config` to point at custom benchmarks.yml.
 
 Notes / Caveats
 - The SSE parser stops at the first problem; text received before it is kept in the row.
