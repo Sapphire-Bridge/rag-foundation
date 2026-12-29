@@ -1,14 +1,21 @@
 import math
 import re
 import statistics
-from pathlib import PurePosixPath
-from typing import Iterable, Optional, Sequence
+import unicodedata
+from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
 
 ARTICLES = {"a", "an", "the"}
 REFUSAL_RE = re.compile(
     r"(i (do not|don't) know|cannot (find|answer)|no answer|no information|not sure|can't find)",
     re.IGNORECASE,
 )
+
+# Extensions that make a reference name one file. "report.v2" has none of them.
+_DOCUMENT_EXTENSIONS = frozenset(
+    "md markdown txt pdf doc docx ppt pptx xls xlsx csv tsv html htm json xml rtf odt yaml yml rst".split()
+)
+_ANY_EXTENSION_RE = re.compile(r"\.[a-z][a-z0-9]{0,4}$")
+_PLACEHOLDER_TITLE = "Source"  # sent by the backend if the provider names no source
 
 
 def _normalize(text: str | None) -> str:
@@ -71,40 +78,118 @@ def extract_gold_doc_ids(rec: dict) -> list[str]:
     return [d["doc_id"] for d in supp if isinstance(d, dict) and d.get("doc_id")]
 
 
-def _same_document(candidate: str, gold: str) -> bool:
-    """
-    Compare two document references, ignoring case.
+class StoredDocument(NamedTuple):
+    """A document of the queried store: its ID and the names it can be cited by."""
 
-    The API cites a document by its display name, often without folder or extension,
-    while gold IDs are usually paths. A missing folder or extension therefore still
-    matches; a different one does not.
-    """
-    cand = PurePosixPath(candidate.strip().lower().replace("\\", "/"))
-    ref = PurePosixPath(gold.strip().lower().replace("\\", "/"))
-    if not cand.name or not ref.name:
-        return False
-    if cand == ref:
-        return True
-    if len(cand.parts) > 1 and len(ref.parts) > 1:
-        return False
-    return cand.name == ref.name or cand.name == ref.stem or cand.stem == ref.name
+    id: int
+    names: tuple[str, ...]
 
 
-def citation_hit(citations: Iterable[dict], gold_doc_ids: Sequence[str]) -> Optional[int]:
-    """
-    None if no gold_doc_ids; 1 if any citation matches; else 0.
+class CitationScore(NamedTuple):
+    hit: Optional[int]  # 1 if any gold document is cited; None without gold documents
+    recall: Optional[float]  # share of the gold documents that are cited
+    documents: list[Optional[int]]  # per citation: the document it names, if that is certain
+    reasons: list[str]  # per citation: "resolved" or why it names no single document
 
-    Every identifying field is checked. `sourceId` alone is not enough: the backend
-    sends a positional ID such as "cit-0" there, and the document name in `title`.
+
+def _normalize_path(name: Any) -> str:
+    path = unicodedata.normalize("NFC", str(name)).strip().replace("\\", "/")
+    return re.sub(r"^(\./)+", "", path).lower()
+
+
+def _split_extension(filename: str) -> tuple[str, str]:
+    stem, dot, extension = filename.rpartition(".")
+    return (stem, extension) if stem and dot else (filename, "")
+
+
+def _matching_documents(reference: Any, inventory: Iterable[StoredDocument]) -> set[int]:
     """
-    if not gold_doc_ids:
-        return None
-    for c in citations or []:
-        for key in ("doc_id", "sourceId", "uri", "title", "filename"):
-            value = c.get(key)
-            if value and any(_same_document(str(value), str(g)) for g in gold_doc_ids):
-                return 1
-    return 0
+    Every document a reference can mean, ignoring case and Unicode form.
+
+    A reference with a folder must be the full path. Without a folder the file name
+    decides, and only a reference without a document extension may leave it out.
+    """
+    ref = _normalize_path(reference)
+    may_omit_extension = _split_extension(ref)[1] not in _DOCUMENT_EXTENSIONS
+    matches = set()
+    for document in inventory:
+        for name in document.names:
+            path = _normalize_path(name)
+            filename = path.rsplit("/", 1)[-1]
+            if "/" in ref:
+                same = path == ref
+            else:
+                same = filename == ref or (may_omit_extension and _split_extension(filename)[0] == ref)
+            if ref and same:
+                matches.add(document.id)
+    return matches
+
+
+def resolve_gold_document(reference: Any, inventory: Sequence[StoredDocument], docs_path: str = "") -> set[int]:
+    """Documents a gold reference can mean. A full path, also below `docs_path`, wins over a file name."""
+    ref = _normalize_path(reference)
+    prefix = f"{_normalize_path(docs_path).rstrip('/')}/" if docs_path else ""
+    exact = {
+        d.id for d in inventory for name in d.names if ref in (_normalize_path(name), prefix + _normalize_path(name))
+    }
+    return exact or _matching_documents(reference, inventory)
+
+
+def _resolve_citation(
+    citation: Mapping[str, Any], inventory: Sequence[StoredDocument], store_id: int
+) -> tuple[Optional[int], str]:
+    if "storeId" in citation and citation["storeId"] != store_id:
+        return None, "foreign_store"
+    candidates: list[set[int]] = []
+    for key in ("doc_id", "documentId"):
+        value = citation.get(key)
+        if value in (None, ""):
+            continue
+        if str(value).isdecimal():
+            candidates.append({d.id for d in inventory if d.id == int(str(value))})
+        else:
+            candidates.append(_matching_documents(value, inventory))
+    for key in ("uri", "filename"):
+        value = citation.get(key)
+        if value and "://" not in str(value):  # an opaque address names no document
+            candidates.append(_matching_documents(value, inventory))
+    title = citation.get("title")
+    if title and title != _PLACEHOLDER_TITLE:
+        matches = _matching_documents(title, inventory)
+        names_a_file = "/" in _normalize_path(title) or _ANY_EXTENSION_RE.search(_normalize_path(title))
+        # A title that names no file, such as "Quarterly report", is only a description.
+        if matches or names_a_file or not candidates:
+            candidates.append(matches)
+    if not candidates:
+        return None, "no_reference"
+    documents = set.intersection(*candidates)
+    if len(documents) == 1:
+        return documents.pop(), "resolved"
+    if documents:
+        return None, "ambiguous"
+    return None, "contradictory" if any(candidates) else "unknown_document"
+
+
+def score_citations(
+    citations: Iterable[Mapping[str, Any]],
+    gold_ids: Iterable[int],
+    inventory: Sequence[StoredDocument],
+    store_id: int,
+) -> CitationScore:
+    """
+    Score citations against the gold documents of one question.
+
+    A citation counts only if all of its references together leave exactly one document
+    of the queried store. `sourceId` is ignored: the backend sends a position ("cit-0").
+    """
+    resolved = [_resolve_citation(c, inventory, store_id) for c in citations]
+    documents = [document for document, _reason in resolved]
+    reasons = [reason for _document, reason in resolved]
+    gold = set(gold_ids)
+    if not gold:
+        return CitationScore(None, None, documents, reasons)
+    found = gold.intersection(d for d in documents if d is not None)
+    return CitationScore(1 if found else 0, len(found) / len(gold), documents, reasons)
 
 
 def mean(values: list[float]) -> float:

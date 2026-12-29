@@ -3,7 +3,5 @@ sample:
   questions: scripts/benchmark/datasets/sample/questions.jsonl
   docs_path: scripts/benchmark/datasets/sample/docs
   concurrency: 2
-  top_k: 5
-  language: en
   max_questions: 100
   description: "Small smoke test: 3 fictional insurance documents, 6 answerable and 2 unanswerable questions."

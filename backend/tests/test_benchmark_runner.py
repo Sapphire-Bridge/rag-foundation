@@ -3,39 +3,29 @@
 
 from __future__ import annotations
 
-import importlib
-import importlib.util
+import hashlib
 import json
-import sys
-from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
-from app.routes import chat as chat_routes
+from tests.fixtures.benchmark import BENCHMARK_DIR, api_client, load, parse_upload
 
-BENCHMARK_DIR = Path(__file__).resolve().parents[2] / "scripts" / "benchmark"
 GOLD = "docs/context/CONTEXT-002.md"
 
-
-def _load(module: str) -> Any:
-    """Load under an alias: `scripts` already resolves to backend/scripts in this suite."""
-    alias = "rag_benchmark"
-    if alias not in sys.modules:
-        spec = importlib.util.spec_from_file_location(
-            alias, BENCHMARK_DIR / "__init__.py", submodule_search_locations=[str(BENCHMARK_DIR)]
-        )
-        assert spec and spec.loader
-        package = importlib.util.module_from_spec(spec)
-        sys.modules[alias] = package
-        spec.loader.exec_module(package)
-    return importlib.import_module(f"{alias}.{module}")
+metrics = load("metrics")
+run_benchmark = load("run_benchmark")
 
 
-metrics = _load("metrics")
-run_benchmark = _load("run_benchmark")
+def _inventory(*names: str) -> list[Any]:
+    """Documents with the IDs 1, 2, ..."""
+    return [metrics.StoredDocument(number, (name,)) for number, name in enumerate(names, 1)]
+
+
+def _hit(citations: list[dict[str, Any]], *names: str) -> int:
+    """Citation hit in store 1 where the first name is the gold document."""
+    return metrics.score_citations(citations, {1}, _inventory(*names), 1).hit
 
 
 @pytest.mark.parametrize(
@@ -43,12 +33,12 @@ run_benchmark = _load("run_benchmark")
     [
         GOLD,
         "CONTEXT-002.md",
-        "CONTEXT-002",  # the runner uploads with displayName = file stem
+        "CONTEXT-002",
         "context-002.MD",
     ],
 )
 def test_citation_hit_ignores_positional_source_id(title: str):
-    assert metrics.citation_hit([{"sourceId": "cit-0", "title": title}], [GOLD]) == 1
+    assert _hit([{"sourceId": "cit-0", "title": title}], GOLD, "docs/context/CONTEXT-003.md") == 1
 
 
 @pytest.mark.parametrize(
@@ -62,7 +52,7 @@ def test_citation_hit_ignores_positional_source_id(title: str):
     ],
 )
 def test_citation_hit_rejects_other_documents(title: str | None):
-    assert metrics.citation_hit([{"sourceId": "cit-0", "title": title}], [GOLD]) == 0
+    assert _hit([{"sourceId": "cit-0", "title": title}], GOLD, "docs/context/CONTEXT-003.md") == 0
 
 
 def test_citation_hit_checks_every_citation_and_field():
@@ -70,89 +60,197 @@ def test_citation_hit_checks_every_citation_and_field():
         {"sourceId": "cit-0", "title": "unrelated"},
         {"sourceId": "cit-1", "title": "Quarterly report", "uri": GOLD},
     ]
-    assert metrics.citation_hit(citations, [GOLD]) == 1
+    assert _hit(citations, GOLD) == 1
 
 
 def test_citation_hit_keeps_dots_in_document_names():
-    assert metrics.citation_hit([{"title": "report.v2"}], ["report.v2.pdf"]) == 1
-    assert metrics.citation_hit([{"title": "report"}], ["report.v2.pdf"]) == 0
+    assert _hit([{"title": "report.v2"}], "report.v2.pdf") == 1
+    assert _hit([{"title": "report"}], "report.v2.pdf") == 0
 
 
 def test_citation_hit_without_gold_or_citations():
-    assert metrics.citation_hit([{"title": GOLD}], []) is None
-    assert metrics.citation_hit([], [GOLD]) == 0
+    without_gold = metrics.score_citations([{"title": GOLD}], [], _inventory(GOLD), 1)
+    assert (without_gold.hit, without_gold.recall) == (None, None)
+    assert _hit([], GOLD) == 0
 
 
-def test_client_scores_citation_from_backend_stream():
-    rag = SimpleNamespace(
-        extract_citations_from_response=lambda _resp: [
-            {"index": 0, "title": "CONTEXT-002", "uri": None, "snippet": "excerpt"}
-        ]
-    )
-    body = "".join(
-        [
-            ": keepalive 1\n\n",
-            'data: {"type": "text-delta", "id": "t", "delta": "It streams answers."}\n\n',
-            *chat_routes._citation_frames(rag, object()),
-            chat_routes._finish_frame(prompt_tokens=1, completion_tokens=1, model="gemini-2.5-flash"),
-            "data: [DONE]\n\n",
-        ]
-    )
-    client = run_benchmark.ApiClient("http://test/api", token="test")
-    client.session = httpx.Client(transport=httpx.MockTransport(lambda _request: httpx.Response(200, text=body)))
-
-    answer, citations, _latency, status = client.ask(1, "q", timeout=5, model=None, top_k=5, language=None)
-
-    assert status == "ok"
-    assert answer == "It streams answers."
-    assert metrics.citation_hit(citations, [GOLD]) == 1
+TWO = ("alpha/policy.md", "beta/policy.md")
 
 
-def _client(handler: Any) -> Any:
-    client = run_benchmark.ApiClient("http://test/api", token="test")
-    client.session = httpx.Client(transport=httpx.MockTransport(handler))
-    return client
+@pytest.mark.parametrize(
+    ("citation", "document", "reason"),
+    [
+        # Each field alone.
+        ({"doc_id": 2}, 2, "resolved"),
+        ({"doc_id": "2"}, 2, "resolved"),
+        ({"doc_id": "beta/policy.md"}, 2, "resolved"),
+        ({"documentId": 2}, 2, "resolved"),
+        ({"uri": "beta/policy.md"}, 2, "resolved"),
+        ({"filename": "beta/policy.md"}, 2, "resolved"),
+        ({"title": "beta/policy.md"}, 2, "resolved"),
+        ({"filename": "policy.md"}, None, "ambiguous"),
+        ({"title": "policy"}, None, "ambiguous"),
+        ({"doc_id": 3}, None, "unknown_document"),
+        ({"uri": "gamma/policy.md"}, None, "unknown_document"),
+        ({"title": "Quarterly report"}, None, "unknown_document"),
+        # Never a reference.
+        ({"sourceId": "2"}, None, "no_reference"),
+        ({"sourceId": "beta/policy.md", "title": "Source"}, None, "no_reference"),
+        ({"uri": "gs://bucket/beta/policy.md"}, None, "no_reference"),
+        ({}, None, "no_reference"),
+        # Fields against each other.
+        ({"doc_id": 2, "title": "policy"}, 2, "resolved"),
+        ({"uri": "beta/policy.md", "filename": "policy.md", "title": "policy"}, 2, "resolved"),
+        ({"uri": "beta/policy.md", "title": "Quarterly report"}, 2, "resolved"),
+        ({"doc_id": 1, "uri": "beta/policy.md"}, None, "contradictory"),
+        ({"uri": "alpha/policy.md", "title": "beta/policy.md"}, None, "contradictory"),
+        ({"filename": "policy.pdf", "title": "alpha/policy.md"}, None, "contradictory"),
+        ({"doc_id": 1, "title": "other.pdf"}, None, "contradictory"),
+        # Store.
+        ({"doc_id": 2, "storeId": 1}, 2, "resolved"),
+        ({"doc_id": 2, "storeId": 9}, None, "foreign_store"),
+        ({"doc_id": 2, "storeId": None}, None, "foreign_store"),
+    ],
+)
+def test_citation_fields_must_agree_on_one_document(citation, document, reason):
+    score = metrics.score_citations([citation], {2}, _inventory(*TWO), 1)
+
+    assert (score.documents, score.reasons) == ([document], [reason])
+    assert score.hit == (1 if document == 2 else 0)
 
 
-def test_upload_sends_full_file_on_every_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(run_benchmark.time, "sleep", lambda _seconds: None)
+def test_names_that_collide_after_normalization_stay_unclear():
+    nfc, nfd = "caf\u00e9.md", "cafe\u0301.md"
+    assert metrics.score_citations([{"title": nfd}], {1}, _inventory(nfc), 1).hit == 1
+    assert metrics.score_citations([{"title": nfc}], {1}, _inventory(nfc, nfd), 1).reasons == ["ambiguous"]
+
+
+def test_gold_reference_prefers_the_full_path():
+    inventory = _inventory("policy.md", "beta/policy.md")
+    assert metrics.resolve_gold_document("policy.md", inventory) == {1}
+    assert metrics.resolve_gold_document("corpus/beta/policy.md", inventory, "corpus") == {2}
+    assert metrics.resolve_gold_document("policy.md", _inventory(*TWO)) == {1, 2}
+    assert metrics.resolve_gold_document("gamma/policy.md", inventory) == set()
+
+
+CONTENT = bytes(range(256)) * 75 + b"\r\n--boundary\x00\nEND"
+
+
+@pytest.mark.parametrize(
+    ("codes", "accepted"), [((503, 200), True), ((429, 503, 200), True), ((429, 429, 429), False), ((400,), False)]
+)
+def test_upload_sends_identical_content_on_every_attempt(tmp_path, monkeypatch, codes, accepted):
+    waits: list[float] = []
+    monkeypatch.setattr(run_benchmark.time, "sleep", waits.append)
     doc = tmp_path / "policy.md"
-    doc.write_text("full document body")
-    bodies: list[bytes] = []
+    doc.write_bytes(CONTENT)
+    attempts: list[tuple[dict[str, str], str, bytes]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
             return httpx.Response(200, json={"status": "DONE"})
-        bodies.append(request.read())
-        return httpx.Response(503) if len(bodies) == 1 else httpx.Response(200, json={"op_id": "doc-1"})
+        attempts.append(parse_upload(request))
+        code = codes[len(attempts) - 1]
+        return httpx.Response(code, json={"op_id": "doc-1", "document_id": 1}, headers={"Retry-After": "60"})
 
-    assert _client(handler).upload_and_poll(1, doc, max_mb=25) is True
-    assert len(bodies) == 2
-    assert all(b"full document body" in body and b'filename="policy.md"' in body for body in bodies)
+    client = api_client(handler)
+    if accepted:
+        assert client.upload_and_poll(1, doc, max_mb=25) is True
+    else:
+        with pytest.raises(httpx.HTTPStatusError, match=str(codes[-1])):
+            client.upload_and_poll(1, doc, max_mb=25)
 
-
-def test_upload_docs_skips_hidden_files(tmp_path: Path):
-    (tmp_path / "policy.md").write_text("body")
-    (tmp_path / ".DS_Store").write_text("junk")
-    (tmp_path / ".uploads.other-store.done").write_text("ok")
-    uploaded: list[str] = []
-    client = SimpleNamespace(upload_and_poll=lambda _store, path, _max_mb: uploaded.append(path.name) or True)
-
-    run_benchmark._upload_docs(client, 1, tmp_path, False, None, 25)
-
-    assert uploaded == ["policy.md"]
+    assert attempts == [({"storeId": "1", "displayName": "policy.md"}, "policy.md", CONTENT)] * len(codes)
+    assert waits == [2.0, 4.0][: len(codes) - 1]
 
 
-def test_sample_benchmark_is_self_contained():
-    repo_root = BENCHMARK_DIR.parents[1]
+def test_upload_polling_survives_429_and_503_without_a_second_upload(tmp_path, monkeypatch):
+    waits: list[float] = []
+    monkeypatch.setattr(run_benchmark.time, "sleep", waits.append)
+    doc = tmp_path / "policy.md"
+    doc.write_text("body")
+    polls = iter(
+        [
+            httpx.Response(429, headers={"Retry-After": "30"}),
+            httpx.Response(503),
+            httpx.Response(200, json={"status": "RUNNING"}),
+            httpx.Response(200, json={"status": "DONE"}),
+        ]
+    )
+    uploads: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return next(polls)
+        uploads.append(request.url.path)
+        return httpx.Response(200, json={"op_id": "doc-1", "document_id": 1})
+
+    assert api_client(handler).upload_and_poll(1, doc, max_mb=25) is True
+    assert (len(uploads), waits) == (1, [2.0, 2.0, 2.0])
+
+
+# --- Sample benchmark ---
+# The expected values are written down here on purpose, not derived from the tested files.
+
+SAMPLE_ANSWERS = {
+    "q1": ("Within 14 days of discovering it.", ["14 days", "14"]),
+    "q2": ("A team lead.", ["team lead"]),
+    "q3": ("10 years.", ["10 years after the claim is closed"]),
+    "q4": ("After 90 days.", ["90 days"]),
+    "q5": ("Within 15 minutes.", ["15 minutes"]),
+    "q6": ("Yes.", ["Yes, it is critical"]),
+}
+SAMPLE_EVIDENCE = {
+    "q1": ("claims-handling.md", "Customers must report property damage within 14 days of discovering it."),
+    "q2": ("claims-handling.md", "Payments above 5,000 euros need a second approval from a team lead."),
+    "q3": ("data-retention.md", "Claims files are kept for 10 years after the claim is closed."),
+    "q4": ("data-retention.md", "Call recordings are deleted after 90 days."),
+    "q5": ("incident-response.md", "The on-call engineer acknowledges a critical incident within 15 minutes."),
+    "q6": ("incident-response.md", "An incident is critical when customers cannot file claims"),
+}
+SAMPLE_UNANSWERABLE = {
+    "q7": "What is the annual salary of a claims handler?",
+    "q8": "Which cloud provider hosts the claims system?",
+}
+SAMPLE_DOCUMENTS = {
+    "claims-handling.md": "8aeda18984de91d458397229c110d077a8e6d586a4c6801e042a83d508e85080",
+    "data-retention.md": "7b3f1c41500210c5c981d29fe2f83240c23eb4e7757cc17c44b6bcd4f53a6d6b",
+    "incident-response.md": "3e576b4f4716142c128f1141f6916510c7dfa1725d9d4728709d7a30bd994729",
+}
+
+
+def _sample() -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    root = BENCHMARK_DIR.parents[1]
     config = run_benchmark._load_config(BENCHMARK_DIR / "benchmarks.yml")
     bench = run_benchmark.BenchmarkDef.from_dict("sample", config["sample"])
-    assert bench.docs_path is not None
-    docs = {p.name for p in (repo_root / bench.docs_path).glob("*.md")}
-    questions = [json.loads(line) for line in (repo_root / bench.questions_path).read_text().splitlines()]
+    questions = [json.loads(line) for line in (root / bench.questions_path).read_text().splitlines()]
+    docs = {p.name: p.read_text(encoding="utf-8") for p in (root / bench.docs_path).iterdir() if p.name[0] != "."}
+    assert [q["id"] for q in questions] == [f"q{i}" for i in range(1, 9)]
+    return {q["id"]: q for q in questions}, docs
 
-    assert docs
-    for question in questions:
-        gold_docs = metrics.extract_gold_doc_ids(question)
-        assert set(gold_docs) <= docs, question["id"]
-        assert bool(gold_docs) is not bool(question.get("unanswerable")), question["id"]
+
+def test_sample_questions_keep_their_answers_and_sources():
+    questions, docs = _sample()
+
+    answerable = {k: q for k, q in questions.items() if not q.get("unanswerable")}
+    assert {k: (q["answer"], q["aliases"]) for k, q in answerable.items()} == SAMPLE_ANSWERS
+    assert {k: q["gold_docs"] for k, q in answerable.items()} == {k: [doc] for k, (doc, _) in SAMPLE_EVIDENCE.items()}
+    for question_id, (doc, sentence) in SAMPLE_EVIDENCE.items():
+        assert sentence in " ".join(docs[doc].split()), question_id
+
+
+def test_sample_keeps_its_unanswerable_questions():
+    questions, _docs = _sample()
+
+    unanswerable = {k: q for k, q in questions.items() if q.get("unanswerable")}
+    assert {k: q["question"] for k, q in unanswerable.items()} == SAMPLE_UNANSWERABLE
+    assert not any(q["answer"] or q["aliases"] or metrics.extract_gold_doc_ids(q) for q in unanswerable.values())
+
+
+def test_sample_documents_are_unchanged_since_the_questions_were_checked():
+    """
+    No test can tell whether a new sentence answers q7 or q8. After changing a document,
+    read it against all eight questions first, and only then update its checksum.
+    """
+    _questions, docs = _sample()
+    assert {name: hashlib.sha256(text.encode()).hexdigest() for name, text in docs.items()} == SAMPLE_DOCUMENTS

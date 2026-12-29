@@ -1,34 +1,53 @@
 """
 Standalone benchmark runner that reuses the existing backend API:
 - Auth via /api/auth/token (dev) or /api/auth/login (email+password) or pass --token
-- Ensure a store exists (creates if missing)
-- Optionally upload docs from a directory (PDFs) and poll indexing
+- Find or create the stores, upload missing docs and check that each store holds exactly the expected files
 - Run questions from a JSONL file through /api/chat (SSE), capture answers + citations
 - Compute EM/F1/refusal/citation-hit and write JSONL/CSV + summary
+
+Exit codes: 0 all rows ok, 1 completed with row errors, 2 invalid run without quality metrics.
 """
+
 from __future__ import annotations
 
 import argparse
-import json
 import concurrent.futures
+import csv
+import datetime
+import json
 import sys
 import time
-from dataclasses import dataclass
+import uuid
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 import httpx
 
 from .metrics import (
-    citation_hit,
     em_f1,
     extract_gold_doc_ids,
     mean,
     p95,
     refusal_ok,
+    resolve_gold_document,
+    score_citations,
 )
+from .stores import InvalidRun, PreparedStore, prepare_store, run_error
 
 DEFAULT_BASE_URL = "http://localhost:8000/api"
+MAX_ATTEMPTS = 3
+RETRY_STATUS_CODES = frozenset({429, 500, 502, 503})
+POLL_INTERVAL_S = 2.0
+# Options of older configs that the chat API does not know.
+IGNORED_OPTIONS = ("top_k", "language")
+CITATION_FIELDS = ("title", "snippet", "sourceId", "doc_id", "documentId", "uri", "filename", "storeId")
+CSV_FIELDS = (
+    "run_id bench id question domain difficulty context_doc expected_behavior pred_answer gold_answer unanswerable "
+    "em f1 refusal_ok citation_hit document_recall latency_ms total_ms wait_ms attempts status "
+    "model_requested model"
+).split()
 
 
 def _load_config(path: Path) -> dict[str, Any]:
@@ -57,11 +76,10 @@ class BenchmarkDef:
     docs_path: Optional[Path]
     docs_path_per_store: dict[str, Path]
     concurrency: int
-    top_k: int
-    language: Optional[str]
     max_questions: Optional[int]
     model: Optional[str] = None
     description: Optional[str] = None
+    ignored_options: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, name: str, data: dict[str, Any]) -> "BenchmarkDef":
@@ -75,17 +93,111 @@ class BenchmarkDef:
             docs_path=Path(data["docs_path"]) if data.get("docs_path") else None,
             docs_path_per_store={k: Path(v) for k, v in (data.get("docs_path_per_store") or {}).items()},
             concurrency=int(data.get("concurrency", 3)),
-            top_k=int(data.get("top_k", 5)),
-            language=data.get("language"),
             max_questions=data.get("max_questions"),
             model=data.get("model"),
             description=data.get("description"),
+            ignored_options=[key for key in IGNORED_OPTIONS if key in data],
         )
 
 
+class _Retry:
+    """Bounded retries of one request."""
+
+    def __init__(self) -> None:
+        self.attempts = 1
+        self.waited_s = 0.0
+
+    def wait(self, resp: httpx.Response) -> bool:
+        """Wait before the next attempt, or return False if this response is final."""
+        if resp.status_code not in RETRY_STATUS_CODES or self.attempts >= MAX_ATTEMPTS:
+            return False
+        delay = 2.0**self.attempts
+        time.sleep(delay)
+        self.waited_s += delay
+        self.attempts += 1
+        return True
+
+
+@dataclass
+class ChatAnswer:
+    """Outcome of one question. Only status "ok" is a complete answer; otherwise `text` is for diagnosis."""
+
+    text: str
+    citations: list[dict[str, Any]]
+    status: str
+    model: Optional[str] = None  # the model the backend reports in the finish frame
+    latency_ms: float = 0.0  # last attempt only
+    total_ms: float = 0.0  # all attempts and waits
+    wait_ms: float = 0.0
+    attempts: int = 1
+
+
+def _read_chat_stream(lines: Iterable[str], deadline: float) -> ChatAnswer:
+    """
+    Read one SSE answer. It is complete only with `finish` followed by `[DONE]`.
+
+    The first problem decides the status. Text received before it is kept.
+    """
+    chunks: list[str] = []
+    citations: list[dict[str, Any]] = []
+    model: Optional[str] = None
+    finished = False
+    status = "incomplete_stream"
+    try:
+        for raw in lines:
+            if time.monotonic() > deadline:
+                status = "timeout"
+                break
+            if not raw.startswith("data:"):
+                continue
+            data = raw[len("data:") :].strip()
+            if data == "[DONE]":
+                status = "ok" if finished else "incomplete_stream"
+                break
+            try:
+                payload = json.loads(data)
+            except ValueError:
+                payload = None
+            if not isinstance(payload, dict):
+                status = "sse_parse_error"
+                break
+            ptype = payload.get("type")
+            if ptype == "error":
+                status = f"sse_error_{payload.get('code') or payload.get('errorText') or 'unknown'}"
+                break
+            if finished:
+                status = "sse_order_error"
+                break
+            if ptype == "text-delta":
+                if not isinstance(payload.get("delta"), str):
+                    status = "sse_parse_error"
+                    break
+                chunks.append(payload["delta"])
+            elif ptype == "source-document":
+                citations.append({key: payload[key] for key in CITATION_FIELDS if key in payload})
+            elif ptype == "finish":
+                if payload.get("finishReason") != "stop":
+                    status = f"finish_{payload.get('finishReason')}"
+                    break
+                finished = True
+                usage = payload.get("usage")
+                model = usage.get("model") if isinstance(usage, dict) else None
+    except httpx.TimeoutException:
+        status = "timeout"
+    except httpx.RequestError:
+        status = "connection_error"
+    return ChatAnswer("".join(chunks).strip(), citations, status, model)
+
+
 class ApiClient:
-    def __init__(self, base_url: str, token: str, timeout: int = 60):
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        timeout: float = 60,
+    ):
         self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
         self.session = httpx.Client(
             timeout=timeout,
             headers={
@@ -95,7 +207,7 @@ class ApiClient:
         )
 
     @classmethod
-    def from_credentials(cls, base_url: str, email: str, password: Optional[str]) -> "ApiClient":
+    def from_credentials(cls, base_url: str, email: str, password: Optional[str], **options: Any) -> "ApiClient":
         headers = {"X-Requested-With": "XMLHttpRequest"}
         if password:
             resp = httpx.post(
@@ -115,21 +227,39 @@ class ApiClient:
         token = resp.json().get("access_token")
         if not token:
             raise SystemExit("Failed to fetch access token")
-        return cls(base_url, token)
+        return cls(base_url, token, **options)
 
-    def ensure_store(self, display_name: str, store_id: Optional[int] = None) -> int:
-        if store_id:
-            return int(store_id)
-        resp = self.session.get(f"{self.base_url}/stores")
-        resp.raise_for_status()
-        for row in resp.json():
-            if row.get("display_name") == display_name:
-                return int(row["id"])
-        created = self.session.post(f"{self.base_url}/stores", json={"display_name": display_name})
-        created.raise_for_status()
-        return int(created.json()["id"])
+    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        retry = _Retry()
+        while True:
+            resp = self.session.request(method, f"{self.base_url}{path}", **kwargs)
+            if not retry.wait(resp):
+                resp.raise_for_status()
+                return resp.json()
 
-    def upload_and_poll(self, store_id: int, file_path: Path, max_mb: int, poll_timeout_s: int = 300) -> bool:
+    def list_documents(self, store_id: int) -> list[dict[str, Any]]:
+        return self._request("GET", f"/documents/store/{store_id}")
+
+    def find_store(self, display_name: str, store_id: Optional[int] = None, create: bool = True) -> dict[str, Any]:
+        """Return the store row with its ID and `fs_name`, which stays unique across databases."""
+        for row in self._request("GET", "/stores"):
+            if row["id"] == store_id if store_id else row.get("display_name") == display_name:
+                return row
+        if store_id or not create:
+            wanted = f"ID {store_id}" if store_id else display_name
+            raise InvalidRun([run_error("store_missing", f"Store {wanted} does not exist for this user")])
+        return self._request("POST", "/stores", json={"display_name": display_name})
+
+    def upload_and_poll(
+        self,
+        store_id: int,
+        file_path: Path,
+        max_mb: int,
+        poll_timeout_s: float = 300,
+        *,
+        display_name: Optional[str] = None,
+        on_accepted: Optional[Callable[[int], None]] = None,
+    ) -> bool:
         # Best-effort MIME guess; backend allow-list must permit it.
         mime = "application/pdf" if file_path.suffix.lower() == ".pdf" else "text/plain"
         size_mb = file_path.stat().st_size / (1024 * 1024)
@@ -137,135 +267,240 @@ class ApiClient:
             raise RuntimeError(f"File {file_path} exceeds max upload size {max_mb} MB")
         # Bytes instead of a file handle: a retry must send the full content again.
         files = {"file": (file_path.name, file_path.read_bytes(), mime)}
-        data = {"storeId": str(store_id), "displayName": file_path.stem}
-        # Best-effort retry on transient errors.
-        attempt = 0
+        data = {"storeId": str(store_id), "displayName": display_name or file_path.name}
+        accepted = self._request("POST", "/upload", data=data, files=files)
+        if on_accepted:
+            on_accepted(accepted["document_id"])
+        deadline = time.monotonic() + poll_timeout_s
         while True:
-            attempt += 1
-            resp = self.session.post(f"{self.base_url}/upload", data=data, files=files)
-            if resp.status_code in (429, 500, 502, 503) and attempt < 3:
-                time.sleep(2 ** attempt)
-                continue
-            resp.raise_for_status()
-            break
-        op_id = resp.json()["op_id"]
-        started = time.monotonic()
-        while True:
-            if time.monotonic() - started > poll_timeout_s:
+            resp = self.session.get(f"{self.base_url}/upload/op-status/{accepted['op_id']}")
+            delay = POLL_INTERVAL_S
+            if resp.status_code not in RETRY_STATUS_CODES:
+                resp.raise_for_status()
+                status = resp.json().get("status")
+                if status in {"DONE", "ERROR"}:
+                    return status == "DONE"
+            if time.monotonic() + delay > deadline:
                 raise TimeoutError(f"Upload polling exceeded {poll_timeout_s}s for {file_path}")
-            status_resp = self.session.get(f"{self.base_url}/upload/op-status/{op_id}")
-            if status_resp.status_code in (429, 500, 502, 503):
-                time.sleep(2)
-                continue
-            status_resp.raise_for_status()
-            stat = status_resp.json().get("status")
-            if stat in {"DONE", "ERROR"}:
-                return stat == "DONE"
-            time.sleep(2)
+            time.sleep(delay)
 
     def ask(
-        self,
-        store_id: int,
-        question: str,
-        timeout: Optional[int],
-        model: Optional[str],
-        top_k: int,
-        language: Optional[str],
-    ) -> tuple[str, list[dict], float, str]:
-        headers = {"Accept": "text/event-stream"}
-        answer_chunks: list[str] = []
-        citations: list[dict] = []
-        status = "ok"
-        t0 = time.perf_counter()
-        body = {"question": question, "storeIds": [store_id], "top_k": top_k}
+        self, store_id: int, question: str, timeout: Optional[float] = None, model: Optional[str] = None
+    ) -> ChatAnswer:
+        """
+        Ask one question. `timeout` limits each attempt, both between two chunks and in total.
+
+        Only an HTTP error before the stream is retried. Once a stream has begun, the
+        backend may already have produced an answer, so its errors are final.
+        """
+        timeout = self.timeout if timeout is None else timeout
+        body: dict[str, Any] = {"question": question, "storeIds": [store_id]}
         if model:
             body["model"] = model
-        if language:
-            body["language"] = language
-        try:
-            with self.session.stream(
-                "POST",
-                f"{self.base_url}/chat",
-                json=body,
-                headers=headers,
-                timeout=timeout,
-            ) as resp:
-                resp.raise_for_status()
-                for raw in resp.iter_lines():
-                    if not raw or raw.startswith(":"):
-                        continue
-                    if raw == "data: [DONE]":
-                        break
-                    if not raw.startswith("data:"):
-                        continue
-                    try:
-                        payload = json.loads(raw.split(": ", 1)[1])
-                    except Exception:
-                        status = "sse_parse_error"
-                        continue
-                    ptype = payload.get("type")
-                    if ptype == "text-delta":
-                        answer_chunks.append(payload.get("delta", ""))
-                    elif ptype == "source-document":
-                        citations.append(
-                            {
-                                "title": payload.get("title"),
-                                "snippet": payload.get("snippet"),
-                                "sourceId": payload.get("sourceId"),
-                            }
-                        )
-                    elif ptype == "error":
-                        status = payload.get("errorText", "error")
-        except httpx.ReadTimeout:
-            status = "timeout"
-        except httpx.RequestError:
-            status = "connection_error"
-        latency_ms = round((time.perf_counter() - t0) * 1000, 1)
-        return "".join(answer_chunks).strip(), citations, latency_ms, status
+        retry = _Retry()
+        started = time.perf_counter()
+        while True:
+            attempt_started = time.perf_counter()
+            try:
+                with self.session.stream(
+                    "POST",
+                    f"{self.base_url}/chat",
+                    json=body,
+                    headers={"Accept": "text/event-stream"},
+                    timeout=timeout,
+                ) as resp:
+                    if resp.is_success:
+                        answer = _read_chat_stream(resp.iter_lines(), time.monotonic() + timeout)
+                    else:
+                        answer = ChatAnswer("", [], f"http_error_{resp.status_code}")
+            except httpx.TimeoutException:
+                resp, answer = None, ChatAnswer("", [], "timeout")
+            except httpx.RequestError:
+                resp, answer = None, ChatAnswer("", [], "connection_error")
+            answer.latency_ms = round((time.perf_counter() - attempt_started) * 1000, 1)
+            answer.attempts = retry.attempts
+            if resp is None or resp.is_success or not retry.wait(resp):
+                break
+        answer.total_ms = round((time.perf_counter() - started) * 1000, 1)
+        answer.wait_ms = round(retry.waited_s * 1000, 1)
+        return answer
 
 
-def _upload_docs(
-    client: ApiClient,
-    store_id: int,
-    docs_path: Optional[Path],
-    skip: bool,
-    sentinel: Optional[Path],
-    max_upload_mb: int,
-) -> None:
-    if skip:
-        print("[info] uploads skipped by config/flag")
-        return
-    if sentinel and sentinel.exists():
-        print(f"[info] uploads previously completed (found {sentinel}); skipping")
-        return
-    if not docs_path:
-        return
-    if not docs_path.exists():
-        print(f"[warn] docs_path {docs_path} does not exist; skipping uploads")
-        return
-    # Hidden files are never documents (.DS_Store, our own .uploads.<store>.done sentinels).
-    files = sorted(p for p in docs_path.glob("**/*") if p.is_file() and not p.name.startswith("."))
-    if not files:
-        print(f"[info] no files found under {docs_path}, skipping uploads")
-        return
-    all_ok = True
-    for p in files:
+class RunOutput:
+    """Result files of one run. Until the run is complete, summary.json says that it is not valid."""
+
+    def __init__(self, out_dir: Path, bench: BenchmarkDef) -> None:
+        self.out_dir = out_dir
+        self.head = {
+            "run_id": uuid.uuid4().hex,
+            "bench": bench.name,
+            "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        }
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("results.jsonl", "results.csv"):
+            (out_dir / name).unlink(missing_ok=True)
+        self.write_summary({"status": "running", "valid": False})
+
+    def write_summary(self, content: dict[str, Any]) -> dict[str, Any]:
+        summary = {**self.head, **content}
+        (self.out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        return summary
+
+    def write_invalid(self, errors: list[dict[str, Any]]) -> dict[str, Any]:
+        for error in errors:
+            print(f"[invalid] {error['code']}: {error['message']}", file=sys.stderr)
+        return self.write_summary({"status": "invalid", "valid": False, "errors": errors})
+
+    def write_rows(self, rows: list[dict[str, Any]]) -> None:
+        with (self.out_dir / "results.jsonl").open("w", encoding="utf-8") as f:
+            for row in rows:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        with (self.out_dir / "results.csv").open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+
+
+def exit_code(summary: dict[str, Any]) -> int:
+    if not summary["valid"]:
+        return 2
+    return 1 if summary["error_count"] else 0
+
+
+def _load_questions(path: Path, limit: Optional[int]) -> list[dict[str, Any]]:
+    try:
+        questions = _read_jsonl(path)
+    except (OSError, ValueError) as exc:
+        raise InvalidRun([run_error("invalid_questions", f"Cannot read {path}: {exc}")]) from exc
+    if limit is not None:
+        questions = questions[:limit]
+    if not questions:
+        raise InvalidRun([run_error("no_questions", f"No questions to run from {path}")])
+    errors = []
+    seen: set[str] = set()
+    for number, record in enumerate(questions, 1):
+        if not isinstance(record, dict) or not isinstance(record.get("question"), str) or not record["question"]:
+            errors.append(run_error("invalid_question", f"Question {number} has no text"))
+            continue
+        record.setdefault("id", f"q{number}")
+        if str(record["id"]) in seen:
+            errors.append(run_error("duplicate_question_id", f"Question ID {record['id']} is used twice"))
+        seen.add(str(record["id"]))
+    if errors:
+        raise InvalidRun(errors)
+    return questions
+
+
+def _prepare_stores(
+    client: ApiClient, bench: BenchmarkDef, questions: list[dict[str, Any]], upload: bool, max_upload_mb: int
+) -> dict[Any, PreparedStore]:
+    """
+    Prepare every store the questions use, once and before any question runs.
+
+    The key is the `store` value of the question, None for the default store.
+    """
+    prepared: dict[Any, PreparedStore] = {}
+    by_id: dict[int, PreparedStore] = {}
+    errors: list[dict[str, Any]] = []
+    for key in dict.fromkeys(q.get("store") or None for q in questions):
         try:
-            ok = client.upload_and_poll(store_id, p, max_upload_mb)
-        except TimeoutError as exc:
-            print(f"[upload] {p.name}: TIMEOUT ({exc})")
-            ok = False
-        except Exception as exc:
-            print(f"[upload] {p.name}: ERROR ({exc})")
-            ok = False
-        print(f"[upload] {p.name}: {'DONE' if ok else 'ERROR'}")
-        all_ok = all_ok and ok
-    if sentinel and all_ok:
-        try:
-            sentinel.parent.mkdir(parents=True, exist_ok=True)
-            sentinel.write_text("ok")
-        except Exception:
-            pass
+            if key is None or key == bench.display_name:
+                name, docs_path = bench.display_name, bench.docs_path
+                store = client.find_store(name, bench.store_id, create=upload)
+            else:
+                name, docs_path = str(key), bench.docs_path_per_store.get(str(key))
+                store = client.find_store(name, key if isinstance(key, int) else None, create=upload)
+            store_id = int(store["id"])
+            if store_id not in by_id:
+                by_id[store_id] = prepare_store(
+                    client, store, name, docs_path, upload=upload, max_upload_mb=max_upload_mb
+                )
+            prepared[key] = by_id[store_id]
+        except InvalidRun as exc:
+            errors += exc.errors
+    if errors:
+        raise InvalidRun(errors)
+    return prepared
+
+
+def _resolve_gold(question: dict[str, Any], store: PreparedStore) -> set[int]:
+    gold: set[int] = set()
+    errors = []
+    for reference in extract_gold_doc_ids(question):
+        matches = resolve_gold_document(reference, store.inventory, store.docs_path)
+        if len(matches) != 1:
+            found = f"matches {len(matches)} documents" if matches else "is missing"
+            message = f"Gold document {reference} of question {question['id']} {found} in store {store.name}"
+            errors.append(run_error("invalid_gold_document", message, question=question["id"], document=reference))
+        gold |= matches
+    if errors:
+        raise InvalidRun(errors)
+    return gold
+
+
+def _score(question: dict[str, Any], gold_ids: set[int], store: PreparedStore, answer: ChatAnswer) -> dict[str, Any]:
+    """Metrics of one row. An incomplete answer earns nothing but stays in every denominator."""
+    gold = question.get("answer")
+    aliases = list(question.get("aliases") or [])
+    unanswerable = bool(question.get("unanswerable")) or gold in (None, "")
+    ok = answer.status == "ok"
+    em, f1 = em_f1(answer.text, gold, aliases) if ok and not unanswerable else (0.0, 0.0)
+    citations = score_citations(answer.citations, gold_ids, store.inventory, store.id)
+    return {
+        "pred_answer": answer.text,
+        "gold_answer": gold,
+        "aliases": aliases,
+        "unanswerable": unanswerable,
+        "em": em,
+        "f1": f1,
+        "refusal_ok": refusal_ok(answer.text if ok else "", unanswerable),
+        "citation_hit": citations.hit if ok or citations.hit is None else 0,
+        "document_recall": citations.recall if ok or citations.recall is None else 0.0,
+        "citations": [
+            {**citation, "document_id": document, "resolution": reason}
+            for citation, document, reason in zip(answer.citations, citations.documents, citations.reasons)
+        ],
+    }
+
+
+def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    ok = [r for r in rows if r["status"] == "ok"]
+    answerable = [r for r in rows if not r["unanswerable"]]
+    unanswerable = [r for r in rows if r["unanswerable"]]
+    with_gold = [r for r in rows if r["citation_hit"] is not None]
+    return {
+        "count": len(rows),
+        "answerable_count": len(answerable),
+        "unanswerable_count": len(unanswerable),
+        "gold_docs_count": len(with_gold),
+        "error_count": len(rows) - len(ok),
+        "error_rate": (len(rows) - len(ok)) / len(rows),
+        "status_counts": dict(Counter(r["status"] for r in rows)),
+        # Over answerable questions. Errors count as 0 in every quality metric.
+        "em": mean([r["em"] for r in answerable]) if answerable else None,
+        "f1": mean([r["f1"] for r in answerable]) if answerable else None,
+        # Over all questions, where an unanswerable question can only score 0.
+        "em_all_questions": mean([r["em"] for r in rows]),
+        "f1_all_questions": mean([r["f1"] for r in rows]),
+        # Over unanswerable questions.
+        "refusal_ok_count": sum(r["refusal_ok"] for r in unanswerable),
+        "refusal_rate": mean([r["refusal_ok"] for r in unanswerable]) if unanswerable else None,
+        # Over questions with gold documents: any gold document cited, and the share of them.
+        "citation_hit_count": sum(r["citation_hit"] for r in with_gold),
+        "citation_hit_rate": mean([r["citation_hit"] for r in with_gold]) if with_gold else None,
+        "document_recall": mean([r["document_recall"] for r in with_gold]) if with_gold else None,
+        "citation_resolution_counts": dict(Counter(c["resolution"] for r in rows for c in r["citations"])),
+        # Complete answers only, last attempt only.
+        "avg_latency_ms": mean([r["latency_ms"] for r in ok]) if ok else None,
+        "p95_latency_ms": p95([r["latency_ms"] for r in ok]) if ok else None,
+        # All questions, with failed attempts and waits.
+        "avg_total_ms": mean([r["total_ms"] for r in rows]),
+        "p95_total_ms": p95([r["total_ms"] for r in rows]),
+        "total_wait_ms": sum(r["wait_ms"] for r in rows),
+        "retry_count": sum(r["attempts"] - 1 for r in rows),
+        "models_requested": sorted({r["model_requested"] or "backend default" for r in rows}),
+        "models_used": sorted({r["model"] for r in rows if r["model"]}),
+    }
 
 
 def run_benchmark(
@@ -273,201 +508,79 @@ def run_benchmark(
     bench: BenchmarkDef,
     out_dir: Path,
     limit: Optional[int] = None,
-    timeout: Optional[int] = None,
+    timeout: Optional[float] = None,
     force_skip_upload: bool = False,
     max_upload_mb: int = 25,
-) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    questions = _read_jsonl(bench.questions_path)
-    max_q = bench.max_questions
-    if limit is not None:
-        max_q = min(limit, max_q) if max_q is not None else limit
-    if max_q:
-        questions = questions[:max_q]
-    default_store_id = client.ensure_store(bench.display_name, bench.store_id)
-    sentinel_default = (bench.docs_path or out_dir) / f".uploads.{bench.display_name}.done"
-    _upload_docs(
-        client,
-        default_store_id,
-        bench.docs_path,
-        bench.skip_upload or force_skip_upload,
-        sentinel_default,
-        max_upload_mb,
-    )
+    model: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Run the benchmark and return the content of summary.json.
 
-    # Cache store ids for per-record store routing.
-    store_cache: dict[str, int] = {bench.display_name: default_store_id}
-    uploaded_sentinels: set[str] = {str(sentinel_default)}
+    `model` overrides the model of every question. If the data basis is not proven, the
+    run ends as invalid before the first question, without quality metrics.
+    """
+    output = RunOutput(out_dir, bench)
+    if bench.ignored_options:
+        print(f"[warn] ignored, because the chat API has no such option: {', '.join(bench.ignored_options)}")
+    limits = [n for n in (limit, bench.max_questions) if n is not None]
+    try:
+        questions = _load_questions(bench.questions_path, min(limits) if limits else None)
+        upload = not (bench.skip_upload or force_skip_upload)
+        stores = _prepare_stores(client, bench, questions, upload, max_upload_mb)
+        gold_ids = [_resolve_gold(q, stores[q.get("store") or None]) for q in questions]
+    except InvalidRun as exc:
+        return output.write_invalid(exc.errors)
+    except httpx.HTTPError as exc:
+        return output.write_invalid([run_error("backend_error", f"{type(exc).__name__}: {exc}")])
 
-    def _run_one(idx: int, rec: dict) -> dict[str, Any]:
-        qid = rec.get("id", f"q{idx}")
-        gold = rec.get("answer")
-        aliases: Iterable[str] = rec.get("aliases") or []
-        expected_docs: list[str] = extract_gold_doc_ids(rec)
-        is_unans = bool(rec.get("unanswerable")) or gold in (None, "")
-        # Optional per-record store override
-        record_store = rec.get("store")
-        store_id = default_store_id
-        store_name = bench.display_name
-        if record_store:
-            if isinstance(record_store, int):
-                store_id = int(record_store)
-                store_name = str(record_store)
-            else:
-                key = str(record_store)
-                if key not in store_cache:
-                    store_cache[key] = client.ensure_store(key)
-                store_id = store_cache[key]
-                store_name = key
-            # Per-store docs upload if provided
-            if bench.docs_path_per_store.get(store_name):
-                doc_path = bench.docs_path_per_store[store_name]
-                sentinel = (doc_path or out_dir) / f".uploads.{store_name}.done"
-                if str(sentinel) not in uploaded_sentinels:
-                    _upload_docs(
-                        client,
-                        store_id,
-                        bench.docs_path_per_store[store_name],
-                        bench.skip_upload or force_skip_upload,
-                        sentinel,
-                        max_upload_mb,
-                    )
-                    uploaded_sentinels.add(str(sentinel))
-        try:
-            attempt = 0
-            while True:
-                attempt += 1
-                try:
-                    model = rec.get("model") or bench.model
-                    pred, cites, latency, status = client.ask(
-                        store_id,
-                        rec["question"],
-                        timeout=timeout,
-                        model=model,
-                        top_k=bench.top_k,
-                        language=bench.language,
-                    )
-                    break
-                except httpx.HTTPStatusError as exc:
-                    code = exc.response.status_code
-                    if attempt < 3 and code in {429, 500, 502, 503}:
-                        time.sleep(2 ** attempt)
-                        continue
-                    raise
-        except httpx.HTTPStatusError as exc:
-            pred, cites, latency, status = "", [], 0.0, f"http_error_{exc.response.status_code}"
-        if is_unans:
-            em, f1 = 0.0, 0.0
-            refusal = refusal_ok(pred, True)
-        else:
-            em, f1 = em_f1(pred, gold, aliases)
-            refusal = None
-        recall = citation_hit(cites, expected_docs)
+    def run_one(question: dict[str, Any], gold: set[int]) -> dict[str, Any]:
+        store = stores[question.get("store") or None]
+        requested = question.get("model") or model or bench.model
+        answer = client.ask(store.id, question["question"], timeout=timeout, model=requested)
         return {
+            "run_id": output.head["run_id"],
             "bench": bench.name,
-            "store_display_name": store_name,
-            "store_id": store_id,
-            "id": qid,
-            "question": rec["question"],
-            "domain": rec.get("domain"),
-            "difficulty": rec.get("difficulty"),
-            "context_doc": rec.get("context_doc"),
-            "expected_behavior": rec.get("expected_behavior"),
-            "top_k": bench.top_k,
-            "pred_answer": pred,
-            "gold_answer": gold,
-            "aliases": list(aliases),
-            "em": em,
-            "f1": f1,
-            "refusal_ok": refusal,
-            "unanswerable": is_unans,
-            "citation_hit": recall,
-            "citations": cites,
-            "latency_ms": latency,
-            "status": status,
-            "model": rec.get("model") or bench.model,
+            "store_display_name": store.name,
+            "store_id": store.id,
+            **{key: question.get(key) for key in ("id", "question", "domain", "difficulty", "context_doc")},
+            "expected_behavior": question.get("expected_behavior"),
+            **_score(question, gold, store, answer),
+            "latency_ms": answer.latency_ms,
+            "total_ms": answer.total_ms,
+            "wait_ms": answer.wait_ms,
+            "attempts": answer.attempts,
+            "status": answer.status,
+            "model_requested": requested,
+            "model": answer.model,
         }
 
-    results: list[dict[str, Any]] = []
-    latencies: list[float] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, bench.concurrency)) as executor:
-        future_to_idx = {
-            executor.submit(_run_one, idx, rec): idx for idx, rec in enumerate(questions, 1)
+        futures = [executor.submit(run_one, q, gold) for q, gold in zip(questions, gold_ids)]
+        for completed, future in enumerate(concurrent.futures.as_completed(futures), 1):
+            future.result()
+            if completed % 10 == 0 or completed == len(futures):
+                print(f"[progress] {completed}/{len(futures)} completed")
+        rows = [future.result() for future in futures]
+
+    output.write_rows(rows)
+    metrics = _summarize(rows)
+    summary = output.write_summary(
+        {
+            "status": "completed_with_errors" if metrics["error_count"] else "completed",
+            "valid": True,
+            "content_verified": all(store.content_verified for store in stores.values()),
+            "ignored_options": bench.ignored_options,
+            **metrics,
         }
-        completed = 0
-        total = len(future_to_idx)
-        for fut in concurrent.futures.as_completed(future_to_idx):
-            row = fut.result()
-            results.append(row)
-            if row["status"] == "ok":
-                latencies.append(row["latency_ms"])
-            completed += 1
-            if completed % 10 == 0 or completed == total:
-                print(f"[progress] {completed}/{total} completed")
-
-    # Write outputs
-    out_jsonl = out_dir / "results.jsonl"
-    out_csv = out_dir / "results.csv"
-    out_summary = out_dir / "summary.json"
-
-    with out_jsonl.open("w") as f:
-        for r in results:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-
-    if results:
-        import csv
-
-        with out_csv.open("w", newline="") as f:
-            writer = csv.DictWriter(
-                f,
-                fieldnames=[
-                    "bench",
-                    "id",
-                    "question",
-                    "domain",
-                    "difficulty",
-                    "context_doc",
-                    "expected_behavior",
-                    "top_k",
-                    "pred_answer",
-                    "gold_answer",
-                    "unanswerable",
-                    "em",
-                    "f1",
-                    "refusal_ok",
-                    "citation_hit",
-                    "latency_ms",
-                    "status",
-                    "model",
-                ],
-            )
-            writer.writeheader()
-            for r in results:
-                writer.writerow({k: r.get(k) for k in writer.fieldnames})
-
-    em_scores = [r["em"] for r in results]
-    f1_scores = [r["f1"] for r in results]
-    refusal_scores = [int(r["refusal_ok"]) for r in results if r.get("refusal_ok") is not None]
-    recalls = [r["citation_hit"] for r in results if r.get("citation_hit") is not None]
-    errors = [r for r in results if r.get("status") != "ok"]
-    summary = {
-        "bench": bench.name,
-        "model": bench.model,
-        "top_k": bench.top_k,
-        "language": bench.language,
-        "count": len(results),
-        "em": mean(em_scores),
-        "f1": mean(f1_scores),
-        "refusal_rate": mean(refusal_scores) if refusal_scores else None,
-        "recall_at_citation": mean(recalls) if recalls else None,
-        "citation_hit_rate": mean(recalls) if recalls else None,
-        "avg_latency_ms": mean(latencies),
-        "p95_latency_ms": p95(latencies),
-        "error_rate": (len(errors) / len(results)) if results else 0.0,
-    }
-    out_summary.write_text(json.dumps(summary, indent=2))
-    print(f"[done] wrote {out_jsonl}, {out_csv}, {out_summary}")
-    print(f"[metrics] EM={summary['em']:.3f} F1={summary['f1']:.3f} avg_latency_ms={summary['avg_latency_ms']:.1f}")
+    )
+    print(f"[done] wrote results.jsonl, results.csv and summary.json to {out_dir}")
+    print(
+        f"[metrics] answerable={metrics['answerable_count']} EM={metrics['em']} F1={metrics['f1']} "
+        f"citation_hits={metrics['citation_hit_count']}/{metrics['gold_docs_count']} "
+        f"refusals={metrics['refusal_ok_count']}/{metrics['unanswerable_count']} "
+        f"errors={metrics['error_count']}/{metrics['count']}"
+    )
+    return summary
 
 
 def parse_args() -> argparse.Namespace:
@@ -480,42 +593,46 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--token", help="Existing bearer token (skips login)")
     p.add_argument("--out-dir", help="Output directory (defaults to artifacts/benchmarks/<bench>)")
     p.add_argument("--limit", type=int, help="Limit number of questions")
-    p.add_argument("--timeout", type=int, help="Per-request timeout seconds (default 60)")
-    p.add_argument("--skip-upload", action="store_true", help="Skip uploading docs even if docs_path is set")
+    p.add_argument("--timeout", type=float, default=60, help="Seconds per attempt (default 60)")
+    p.add_argument("--skip-upload", action="store_true", help="Upload nothing; the store is still checked")
     p.add_argument("--max-upload-mb", type=int, default=25, help="Max upload size per file (MB)")
     p.add_argument("--model", help="Override model to use for all questions")
     return p.parse_args()
 
 
-def main() -> None:
+def main() -> int:
     args = parse_args()
     cfg = _load_config(Path(args.config))
     if args.bench not in cfg:
         raise SystemExit(f"Benchmark {args.bench} not found in {args.config}")
+    if not args.token and not args.email:
+        raise SystemExit("Provide --token or --email (with optional --password)")
     bench = BenchmarkDef.from_dict(args.bench, cfg[args.bench])
-    if args.model:
-        bench.model = args.model
-    token = args.token
-    if not token:
-        if not args.email:
-            raise SystemExit("Provide --token or --email (with optional --password)")
-        client = ApiClient.from_credentials(args.base_url, args.email, args.password)
-    else:
-        client = ApiClient(args.base_url, token)
     out_dir = Path(args.out_dir) if args.out_dir else Path("artifacts/benchmarks") / bench.name
-    run_benchmark(
-        client,
-        bench,
-        out_dir=out_dir,
-        limit=args.limit,
-        timeout=args.timeout,
-        force_skip_upload=args.skip_upload,
-        max_upload_mb=args.max_upload_mb,
+    output = RunOutput(out_dir, bench)  # before login, so that old results never outlive a failed start
+    options = {"timeout": args.timeout}
+    try:
+        if args.token:
+            client = ApiClient(args.base_url, args.token, **options)
+        else:
+            client = ApiClient.from_credentials(args.base_url, args.email, args.password, **options)
+    except httpx.HTTPError as exc:
+        return exit_code(output.write_invalid([run_error("auth_failed", f"{type(exc).__name__}: {exc}")]))
+    return exit_code(
+        run_benchmark(
+            client,
+            bench,
+            out_dir=out_dir,
+            limit=args.limit,
+            force_skip_upload=args.skip_upload,
+            max_upload_mb=args.max_upload_mb,
+            model=args.model,
+        )
     )
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt:
-        sys.exit(1)
+        sys.exit(130)
